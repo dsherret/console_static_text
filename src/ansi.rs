@@ -81,6 +81,12 @@ pub(crate) fn escape_len(text: &str) -> usize {
   }
 }
 
+#[inline]
+pub(crate) fn tab_advance(col: usize) -> usize {
+  const TAB_WIDTH: usize = 8;
+  TAB_WIDTH - (col % TAB_WIDTH)
+}
+
 pub(crate) fn visible_width(text: &str) -> usize {
   let bytes = text.as_bytes();
   if let Some(first_special) =
@@ -88,13 +94,13 @@ pub(crate) fn visible_width(text: &str) -> usize {
   {
     let rest = &text[first_special..];
     if !has_escape_byte(rest) {
-      return first_special + plain_char_width(rest);
+      return first_special + plain_char_width_at(rest, first_special);
     }
     let mut width = first_special;
     for_each_token(rest, |token| {
       let chunk = &rest[token.range];
       if !token.is_escape {
-        width += plain_char_width(chunk);
+        width += plain_char_width_at(chunk, width);
       } else if chunk == "\u{1b}[1C" {
         width += 1;
       }
@@ -103,14 +109,6 @@ pub(crate) fn visible_width(text: &str) -> usize {
   } else {
     bytes.len()
   }
-}
-
-#[inline]
-fn plain_char_width(text: &str) -> usize {
-  text
-    .chars()
-    .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-    .sum()
 }
 
 /// Returns `Some(width)` if the visible width of `text` is `<= max_width`, or
@@ -139,6 +137,12 @@ pub(crate) fn bounded_visible_width(
         }
       }
       i += len;
+    } else if b == b'\t' {
+      width += tab_advance(width);
+      if width > max_width {
+        return None;
+      }
+      i += 1;
     } else {
       let c = text[i..].chars().next().unwrap();
       width += UnicodeWidthChar::width(c).unwrap_or(0);
@@ -154,6 +158,19 @@ pub(crate) fn bounded_visible_width(
 #[inline]
 pub(crate) fn has_escape_byte(text: &str) -> bool {
   text.bytes().any(is_ground_escape_byte)
+}
+
+#[inline]
+fn plain_char_width_at(text: &str, start_col: usize) -> usize {
+  let mut col = start_col;
+  for c in text.chars() {
+    if c == '\t' {
+      col += tab_advance(col);
+    } else {
+      col += UnicodeWidthChar::width(c).unwrap_or(0);
+    }
+  }
+  col - start_col
 }
 
 #[inline]
@@ -458,8 +475,19 @@ mod test {
     assert_eq!(super::bounded_visible_width("\x1b[31m", 0), Some(0));
     assert_eq!(super::bounded_visible_width("\x1b[1C", 0), None);
     assert_eq!(super::bounded_visible_width("a", 0), None);
-    assert_eq!(super::bounded_visible_width("\t\r\x7f", 0), Some(0));
-    assert_eq!(super::visible_width("\t\r\x7f"), 0);
+    assert_eq!(super::bounded_visible_width("\r\x7f", 0), Some(0));
+    assert_eq!(super::bounded_visible_width("\t\r\x7f", 7), None);
+    assert_eq!(super::bounded_visible_width("\t\r\x7f", 8), Some(8));
+    assert_eq!(super::bounded_visible_width("a\tb", 9), Some(9));
+    assert_eq!(super::bounded_visible_width("a\tb", 8), None);
+    assert_eq!(super::visible_width("\t\r\x7f"), 8);
+    assert_eq!(super::visible_width("a\tb"), 9);
+    assert_eq!(super::visible_width("0123456\tb"), 9);
+    assert_eq!(super::visible_width("01234567\tb"), 17);
+    assert_eq!(
+      super::visible_width("\x1b[32ma\x1b[0m\t\x1b[31mb\x1b[0m"),
+      9
+    );
   }
 
   #[test]
