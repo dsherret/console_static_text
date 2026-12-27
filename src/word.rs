@@ -39,24 +39,38 @@ impl<'a> Iterator for TokenIterator<'a> {
       return None;
     }
 
-    let mut chars = remaining_text.char_indices();
-    let (_, first_char) = chars.next().unwrap();
-    let token = match first_char {
-      '\n' => WordToken::LfNewLine,
-      '\r'
-        if remaining_text.as_bytes().get(first_char.len_utf8())
-          == Some(&b'\n') =>
-      {
-        WordToken::CrlfNewLine
+    let bytes = remaining_text.as_bytes();
+    let first_byte = bytes[0];
+    let token = if first_byte < 0x80 {
+      match first_byte {
+        b'\n' => WordToken::LfNewLine,
+        b'\r' if bytes.get(1) == Some(&b'\n') => WordToken::CrlfNewLine,
+        // a lone '\r' is treated as part of a word — match find_word_boundary
+        b if is_ascii_ws_non_crlf(b) => {
+          let end = find_whitespace_run_end(remaining_text, 1);
+          WordToken::WhiteSpace(&remaining_text[..end])
+        }
+        0x1b => {
+          let esc_end = crate::ansi::escape_len(remaining_text);
+          let end = find_word_boundary(remaining_text, esc_end)
+            .unwrap_or(remaining_text.len());
+          WordToken::Word(&remaining_text[..end])
+        }
+        _ => {
+          let end = find_word_boundary(remaining_text, 1)
+            .unwrap_or(remaining_text.len());
+          WordToken::Word(&remaining_text[..end])
+        }
       }
-      // a lone `\r` is treated as part of a word — match find_word_boundary below
-      c if c.is_whitespace() && c != '\r' => {
-        let end = find_whitespace_run_end(remaining_text);
+    } else {
+      let first_char = remaining_text.chars().next().unwrap();
+      let start = first_char.len_utf8();
+      if first_char.is_whitespace() {
+        let end = find_whitespace_run_end(remaining_text, start);
         WordToken::WhiteSpace(&remaining_text[..end])
-      }
-      _ => {
-        let end =
-          find_word_boundary(remaining_text).unwrap_or(remaining_text.len());
+      } else {
+        let end = find_word_boundary(remaining_text, start)
+          .unwrap_or(remaining_text.len());
         WordToken::Word(&remaining_text[..end])
       }
     };
@@ -65,34 +79,58 @@ impl<'a> Iterator for TokenIterator<'a> {
   }
 }
 
-fn find_whitespace_run_end(text: &str) -> usize {
-  for (index, c) in text.char_indices() {
-    // newlines and lone `\r` end the whitespace run
-    match c {
-      '\n' => return index,
-      '\r' => return index,
-      c if !c.is_whitespace() => return index,
-      _ => {}
-    }
-  }
-  text.len()
+#[inline]
+fn is_ascii_ws_non_crlf(b: u8) -> bool {
+  // u8::is_ascii_whitespace omits 0x0b (VT), which char::is_whitespace includes
+  matches!(b, b' ' | b'\t' | 0x0b | 0x0c)
 }
 
-fn find_word_boundary(text: &str) -> Option<usize> {
+fn find_whitespace_run_end(text: &str, mut i: usize) -> usize {
   let bytes = text.as_bytes();
-  let mut i = 0;
   while i < bytes.len() {
-    if bytes[i] == 0x1b {
-      i += crate::ansi::escape_len(&text[i..]);
+    let b = bytes[i];
+    if is_ascii_ws_non_crlf(b) {
+      i += 1;
       continue;
     }
+    if b < 0x80 {
+      return i;
+    }
     let c = text[i..].chars().next().unwrap();
-    match c {
-      '\n' => return Some(i),
-      '\r' if bytes.get(i + 1) == Some(&b'\n') => return Some(i),
-      '\r' => {} // don't bother with \r only newlines... skip
-      c if c.is_whitespace() => return Some(i),
-      _ => {}
+    if !c.is_whitespace() {
+      return i;
+    }
+    i += c.len_utf8();
+  }
+  bytes.len()
+}
+
+fn find_word_boundary(text: &str, mut i: usize) -> Option<usize> {
+  let bytes = text.as_bytes();
+  while i < bytes.len() {
+    let b = bytes[i];
+    // non-space ASCII >= 0x21 (0x21..=0x7f) never ends a word
+    if (b as i8) > 0x20 {
+      i += 1;
+      continue;
+    }
+    if b < 0x80 {
+      match b {
+        b' ' | b'\t' | b'\n' | 0x0b | 0x0c => return Some(i),
+        b'\r' if bytes.get(i + 1) == Some(&b'\n') => return Some(i),
+        0x1b => {
+          i += crate::ansi::escape_len(&text[i..]);
+          continue;
+        }
+        _ => {
+          i += 1;
+          continue;
+        }
+      }
+    }
+    let c = text[i..].chars().next().unwrap();
+    if c.is_whitespace() {
+      return Some(i);
     }
     i += c.len_utf8();
   }
@@ -223,6 +261,20 @@ mod tokenize_tests {
     assert_eq!(
       tokenize_words("\x1b]0;hello world\x07ok").collect::<Vec<_>>(),
       [WordToken::Word("\x1b]0;hello world\x07ok")]
+    );
+  }
+
+  #[test]
+  fn tokenize_words_vertical_tab_and_unicode_whitespace() {
+    assert_eq!(
+      tokenize_words("a\x0bb\u{3000}\u{00a0}c").collect::<Vec<_>>(),
+      [
+        WordToken::Word("a"),
+        WordToken::WhiteSpace("\x0b"),
+        WordToken::Word("b"),
+        WordToken::WhiteSpace("\u{3000}\u{00a0}"),
+        WordToken::Word("c"),
+      ]
     );
   }
 }

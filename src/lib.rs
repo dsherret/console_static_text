@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 
 use ansi::strip_ansi_codes;
 use unicode_width::UnicodeWidthStr;
@@ -72,41 +73,79 @@ struct Line {
   pub text: String,
 }
 
-// A line described as a sequence of borrowed segments from the source text
-// plus a hanging-indent prefix. We defer allocating the final `String` until
-// we know the line will actually be displayed — items above the console
-// height, or paragraphs above a tall item's visible window, never pay the
-// concatenation cost.
+enum LineSegments {
+  Empty,
+  Single(Range<usize>),
+  Multiple(Vec<Range<usize>>),
+}
+
+// A line described as borrowed byte ranges within its source paragraph plus a
+// hanging-indent prefix. Contiguous ranges coalesce into a single span so most
+// lines allocate no `Vec`, and final `String` materialization is deferred until
+// a line survives height truncation.
 struct PendingLine<'a> {
+  source: &'a str,
   indent: usize,
-  segments: Vec<&'a str>,
+  segments: LineSegments,
   total_bytes: usize,
   char_width: usize,
 }
 
 impl<'a> PendingLine<'a> {
-  fn new(indent: usize) -> Self {
+  fn new(source: &'a str, indent: usize) -> Self {
     Self {
+      source,
       indent,
-      segments: Vec::new(),
+      segments: LineSegments::Empty,
       total_bytes: 0,
       char_width: indent,
     }
   }
 
-  fn push_segment(&mut self, s: &'a str, visible_width: usize) {
-    self.segments.push(s);
-    self.total_bytes += s.len();
+  fn push_range(&mut self, range: Range<usize>, visible_width: usize) {
+    let len = range.len();
+    if len == 0 {
+      return;
+    }
+    match &mut self.segments {
+      LineSegments::Empty => {
+        self.segments = LineSegments::Single(range);
+      }
+      LineSegments::Single(cur) => {
+        if cur.end == range.start {
+          cur.end = range.end;
+        } else {
+          let prev = cur.clone();
+          self.segments = LineSegments::Multiple(vec![prev, range]);
+        }
+      }
+      LineSegments::Multiple(ranges) => {
+        if let Some(last) = ranges.last_mut()
+          && last.end == range.start
+        {
+          last.end = range.end;
+        } else {
+          ranges.push(range);
+        }
+      }
+    }
+    self.total_bytes += len;
     self.char_width += visible_width;
   }
 
   fn into_line(self) -> Line {
     let mut text = String::with_capacity(self.indent + self.total_bytes);
-    for _ in 0..self.indent {
-      text.push(' ');
-    }
-    for seg in self.segments {
-      text.push_str(seg);
+    push_spaces(&mut text, self.indent);
+    match self.segments {
+      LineSegments::Empty => {}
+      LineSegments::Single(range) => {
+        text.push_str(&self.source[range]);
+      }
+      LineSegments::Multiple(ranges) => {
+        for range in ranges {
+          text.push_str(&self.source[range]);
+        }
+      }
     }
     Line {
       char_width: self.char_width,
@@ -115,7 +154,7 @@ impl<'a> PendingLine<'a> {
   }
 
   fn has_content(&self) -> bool {
-    !self.segments.is_empty() || self.indent > 0
+    !matches!(self.segments, LineSegments::Empty) || self.indent > 0
   }
 
   fn has_visible_content(&self) -> bool {
@@ -544,8 +583,8 @@ fn wrap_paragraph_into<'a>(
     && trimmed.bytes().all(|b| b.wrapping_sub(0x20) < 0x5f)
   {
     if !trimmed.is_empty() {
-      let mut pl = PendingLine::new(0);
-      pl.push_segment(trimmed, trimmed.len());
+      let mut pl = PendingLine::new(text, 0);
+      pl.push_range(0..trimmed.len(), trimmed.len());
       lines.push_back(pl);
     }
     return;
@@ -557,11 +596,16 @@ fn wrap_paragraph_into<'a>(
     hanging_indent
   };
   let half_available_width = (terminal_width - hanging_indent) / 2;
-  let mut current_line = PendingLine::new(0);
+  let mut current_line = PendingLine::new(text, 0);
   let mut line_width: usize = 0;
-  let mut pending_whitespace: Option<&'a str> = None;
+  let mut pending_whitespace: Option<(Range<usize>, usize)> = None;
+  let mut token_start = 0;
 
   for token in tokenize_words(text) {
+    let token_len = token.len();
+    let token_range = token_start..token_start + token_len;
+    token_start += token_len;
+
     match token {
       WordToken::Word(word) => {
         match ansi::bounded_visible_width(word, half_available_width) {
@@ -573,7 +617,7 @@ fn wrap_paragraph_into<'a>(
                   lines,
                   std::mem::replace(
                     &mut current_line,
-                    PendingLine::new(hanging_indent),
+                    PendingLine::new(text, hanging_indent),
                   ),
                   max_lines,
                 );
@@ -582,16 +626,17 @@ fn wrap_paragraph_into<'a>(
                 line_width = current_line.char_width;
               }
               pending_whitespace = None;
-            } else if let Some(ws) = pending_whitespace.take() {
-              let ws_width = visible_whitespace_width(ws);
-              current_line.push_segment(ws, ws_width);
+            } else if let Some((ws_range, ws_width)) = pending_whitespace.take()
+            {
+              current_line.push_range(ws_range, ws_width);
             }
 
             if terminal_width > 0
               && word.bytes().all(|b| b.wrapping_sub(0x20) < 0x5f)
             {
               wrap_ascii_long_word(
-                word,
+                text,
+                token_range,
                 hanging_indent,
                 terminal_width,
                 max_lines,
@@ -601,6 +646,8 @@ fn wrap_paragraph_into<'a>(
               );
             } else if !ansi::has_escape_byte(word) {
               wrap_plain_chunk(
+                text,
+                token_range.start,
                 word,
                 hanging_indent,
                 terminal_width,
@@ -613,6 +660,8 @@ fn wrap_paragraph_into<'a>(
               // break the word at char boundaries across multiple lines,
               // preserving ANSI escapes as zero-width segments (except \x1b[1C)
               ansi::for_each_token(word, |ansi_token| {
+                let abs_start = token_range.start + ansi_token.range.start;
+                let abs_end = token_range.start + ansi_token.range.end;
                 let chunk = &word[ansi_token.range];
                 if ansi_token.is_escape {
                   if chunk == "\u{1b}[1C" {
@@ -623,20 +672,22 @@ fn wrap_paragraph_into<'a>(
                         lines,
                         std::mem::replace(
                           &mut current_line,
-                          PendingLine::new(hanging_indent),
+                          PendingLine::new(text, hanging_indent),
                         ),
                         max_lines,
                       );
                       line_width = hanging_indent;
                     }
-                    current_line.push_segment(chunk, 1);
+                    current_line.push_range(abs_start..abs_end, 1);
                     line_width += 1;
                   } else {
-                    current_line.push_segment(chunk, 0);
+                    current_line.push_range(abs_start..abs_end, 0);
                   }
                   return;
                 }
                 wrap_plain_chunk(
+                  text,
+                  abs_start,
                   chunk,
                   hanging_indent,
                   terminal_width,
@@ -652,11 +703,11 @@ fn wrap_paragraph_into<'a>(
             if line_width > terminal_width {
               pending_whitespace = None;
               line_width = current_line.char_width;
-            } else if let Some(ws) = pending_whitespace.take() {
-              let ws_width = visible_whitespace_width(ws);
-              current_line.push_segment(ws, ws_width);
+            } else if let Some((ws_range, ws_width)) = pending_whitespace.take()
+            {
+              current_line.push_range(ws_range, ws_width);
             }
-            current_line.push_segment(word, 0);
+            current_line.push_range(token_range, 0);
           }
           Some(word_width) => {
             if line_width + word_width > terminal_width {
@@ -665,7 +716,7 @@ fn wrap_paragraph_into<'a>(
                   lines,
                   std::mem::replace(
                     &mut current_line,
-                    PendingLine::new(hanging_indent),
+                    PendingLine::new(text, hanging_indent),
                   ),
                   max_lines,
                 );
@@ -675,18 +726,18 @@ fn wrap_paragraph_into<'a>(
               }
               pending_whitespace = None;
             }
-            if let Some(ws) = pending_whitespace.take() {
-              let ws_width = visible_whitespace_width(ws);
-              current_line.push_segment(ws, ws_width);
+            if let Some((ws_range, ws_width)) = pending_whitespace.take() {
+              current_line.push_range(ws_range, ws_width);
             }
-            current_line.push_segment(word, word_width);
+            current_line.push_range(token_range, word_width);
             line_width += word_width;
           }
         }
       }
       WordToken::WhiteSpace(ws) => {
-        pending_whitespace = Some(ws);
-        line_width += visible_whitespace_width(ws);
+        let ws_width = visible_whitespace_width(ws);
+        pending_whitespace = Some((token_range, ws_width));
+        line_width += ws_width;
       }
       WordToken::LfNewLine | WordToken::CrlfNewLine => {
         // the caller splits on '\n' before invoking this function, so
@@ -701,8 +752,10 @@ fn wrap_paragraph_into<'a>(
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_ascii_long_word<'a>(
-  word: &'a str,
+  source: &'a str,
+  word_range: Range<usize>,
   hanging_indent: usize,
   terminal_width: usize,
   max_lines: Option<NonZeroUsize>,
@@ -710,17 +763,19 @@ fn wrap_ascii_long_word<'a>(
   current_line: &mut PendingLine<'a>,
   line_width: &mut usize,
 ) {
+  let word_len = word_range.len();
   let first_cap = terminal_width.saturating_sub(*line_width);
   debug_assert!(first_cap > 0);
-  if word.len() <= first_cap {
-    current_line.push_segment(word, word.len());
-    *line_width += word.len();
+  if word_len <= first_cap {
+    current_line.push_range(word_range, word_len);
+    *line_width += word_len;
     return;
   }
 
-  let rem = &word[first_cap..];
+  let rem_start = word_range.start + first_cap;
+  let rem_len = word_range.end - rem_start;
   let cont_width = terminal_width - hanging_indent;
-  let num_cont_lines = rem.len().div_ceil(cont_width);
+  let num_cont_lines = rem_len.div_ceil(cont_width);
 
   if let Some(max) = max_lines
     && num_cont_lines >= max.get()
@@ -728,40 +783,43 @@ fn wrap_ascii_long_word<'a>(
     let max = max.get();
     lines.clear();
     let start_cont = num_cont_lines - max;
-    let mut offset = start_cont * cont_width;
+    let mut offset = rem_start + start_cont * cont_width;
     for _ in 0..max - 1 {
-      let mut pl = PendingLine::new(hanging_indent);
-      pl.push_segment(&rem[offset..offset + cont_width], cont_width);
+      let mut pl = PendingLine::new(source, hanging_indent);
+      pl.push_range(offset..offset + cont_width, cont_width);
       lines.push_back(pl);
       offset += cont_width;
     }
-    let tail = &rem[offset..];
-    let mut pl = PendingLine::new(hanging_indent);
-    pl.push_segment(tail, tail.len());
+    let tail_len = word_range.end - offset;
+    let mut pl = PendingLine::new(source, hanging_indent);
+    pl.push_range(offset..word_range.end, tail_len);
     *current_line = pl;
-    *line_width = hanging_indent + tail.len();
+    *line_width = hanging_indent + tail_len;
     return;
   }
 
-  current_line.push_segment(&word[..first_cap], first_cap);
+  current_line.push_range(word_range.start..rem_start, first_cap);
   push_bounded(
     lines,
-    std::mem::replace(current_line, PendingLine::new(hanging_indent)),
+    std::mem::replace(current_line, PendingLine::new(source, hanging_indent)),
     max_lines,
   );
-  let mut offset = 0;
-  while rem.len() - offset > cont_width {
-    let mut pl = PendingLine::new(hanging_indent);
-    pl.push_segment(&rem[offset..offset + cont_width], cont_width);
+  let mut offset = rem_start;
+  while word_range.end - offset > cont_width {
+    let mut pl = PendingLine::new(source, hanging_indent);
+    pl.push_range(offset..offset + cont_width, cont_width);
     push_bounded(lines, pl, max_lines);
     offset += cont_width;
   }
-  let tail = &rem[offset..];
-  current_line.push_segment(tail, tail.len());
-  *line_width = hanging_indent + tail.len();
+  let tail_len = word_range.end - offset;
+  current_line.push_range(offset..word_range.end, tail_len);
+  *line_width = hanging_indent + tail_len;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_plain_chunk<'a>(
+  source: &'a str,
+  chunk_start: usize,
   chunk: &'a str,
   hanging_indent: usize,
   terminal_width: usize,
@@ -781,11 +839,17 @@ fn wrap_plain_chunk<'a>(
       && (seg_width > 0 || current_line.has_visible_content())
     {
       if byte_pos > seg_start {
-        current_line.push_segment(&chunk[seg_start..byte_pos], seg_width);
+        current_line.push_range(
+          (chunk_start + seg_start)..(chunk_start + byte_pos),
+          seg_width,
+        );
       }
       push_bounded(
         lines,
-        std::mem::replace(current_line, PendingLine::new(hanging_indent)),
+        std::mem::replace(
+          current_line,
+          PendingLine::new(source, hanging_indent),
+        ),
         max_lines,
       );
       *line_width = hanging_indent;
@@ -797,7 +861,10 @@ fn wrap_plain_chunk<'a>(
     byte_pos += c_len;
   }
   if byte_pos > seg_start {
-    current_line.push_segment(&chunk[seg_start..byte_pos], seg_width);
+    current_line.push_range(
+      (chunk_start + seg_start)..(chunk_start + byte_pos),
+      seg_width,
+    );
   }
 }
 
@@ -845,9 +912,23 @@ fn first_visible_width(word: &str) -> usize {
 }
 
 fn visible_whitespace_width(s: &str) -> usize {
+  if s.is_ascii() {
+    return s.len();
+  }
   s.chars()
     .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(1))
     .sum()
+}
+
+fn push_spaces(out: &mut String, mut count: usize) {
+  const SPACES: &str = "                                ";
+  while count >= SPACES.len() {
+    out.push_str(SPACES);
+    count -= SPACES.len();
+  }
+  if count > 0 {
+    out.push_str(&SPACES[..count]);
+  }
 }
 
 fn are_collections_equal<T: PartialEq>(a: &[T], b: &[T]) -> bool {
@@ -1295,6 +1376,17 @@ mod test {
     let mut tester = Tester::new();
     let result = tester.render("0123456789 \x1b[0m").unwrap();
     assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~0123456789\x1b[0m~MOVE0~");
+
+    // dropped whitespace gaps split into multiple segments and coalesce after
+    let mut tester = Tester::new();
+    let result = tester.render("0123456789 \x1b[0m \x1b[1m").unwrap();
+    assert_eq!(
+      result,
+      "~MOVE0~~CLEAR_CDOWN~0123456789\x1b[0m\x1b[1m~MOVE0~"
+    );
+    let mut tester = Tester::new();
+    let result = tester.render("\x1b[0m         ab cd").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~\x1b[0mab cd~MOVE0~");
 
     // ANSI escape containing spaces is not split across lines
     let mut tester = Tester::new();
