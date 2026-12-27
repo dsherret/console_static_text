@@ -48,7 +48,7 @@ fn single_item_many_paragraphs(bencher: divan::Bencher, n: usize) {
 // break.
 #[divan::bench(args = [80, 800, 8_000, 80_000])]
 fn single_long_line(bencher: divan::Bencher, len: usize) {
-  let text: String = std::iter::repeat('x').take(len).collect();
+  let text = "x".repeat(len);
   let items = [TextItem::new_owned(text)];
   bencher.bench_local(|| {
     let mut s = ConsoleStaticText::new(|| SIZE);

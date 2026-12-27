@@ -34,6 +34,7 @@ fn vts_move_down(count: usize) -> String {
   }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextItem<'a> {
   Text(Cow<'a, str>),
   HangingText { text: Cow<'a, str>, indent: u16 },
@@ -135,10 +136,11 @@ pub struct ConsoleStaticText {
 
 impl std::fmt::Debug for ConsoleStaticText {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("StaticText")
+    f.debug_struct("ConsoleStaticText")
       .field("last_lines", &self.last_lines)
       .field("last_size", &self.last_size)
-      .finish()
+      .field("keep_cursor_zero_column", &self.keep_cursor_zero_column)
+      .finish_non_exhaustive()
   }
 }
 
@@ -160,15 +162,16 @@ impl ConsoleStaticText {
   /// retrieved from stderr.
   #[cfg(feature = "sized")]
   pub fn new_sized() -> Option<Self> {
-    if !atty::is(atty::Stream::Stderr) || console::size().is_none() {
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr())
+      || console::size().is_none()
+    {
       None
     } else {
       Some(Self::new(|| {
-        let size = console::size();
-        ConsoleSize {
-          cols: size.map(|s| s.0.0),
-          rows: size.map(|s| s.1.0),
-        }
+        console::size().unwrap_or(ConsoleSize {
+          cols: None,
+          rows: None,
+        })
       }))
     }
   }
@@ -183,7 +186,14 @@ impl ConsoleStaticText {
   }
 
   pub fn eprint_clear(&mut self) -> std::io::Result<()> {
-    if let Some(text) = self.render_clear() {
+    self.eprint_clear_with_size(self.console_size())
+  }
+
+  pub fn eprint_clear_with_size(
+    &mut self,
+    size: ConsoleSize,
+  ) -> std::io::Result<()> {
+    if let Some(text) = self.render_clear_with_size(size) {
       std::io::stderr().write_all(text.as_bytes())?;
     }
     Ok(())
@@ -1142,5 +1152,21 @@ mod test {
       result,
       "~MOVE0~~CLEAR_CDOWN~\x1b]0;hello world\x07ok~MOVE0~"
     );
+  }
+
+  #[test]
+  fn debug_impl_and_text_item_derives() {
+    let item = TextItem::with_hanging_indent("hello", 2);
+    assert_eq!(item.clone(), item);
+    assert!(format!("{:?}", item).contains("HangingText"));
+
+    let s = ConsoleStaticText::new(|| ConsoleSize {
+      cols: Some(80),
+      rows: Some(25),
+    });
+    let debug = format!("{:?}", s);
+    assert!(debug.starts_with("ConsoleStaticText"));
+    assert!(debug.contains("keep_cursor_zero_column: true"));
+    assert!(debug.ends_with(".. }"));
   }
 }

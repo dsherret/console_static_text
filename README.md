@@ -19,16 +19,16 @@ let mut static_text = ConsoleStaticText::new(|| {
 });
 
 static_text.eprint("initial\ntext").unwrap();
-std::thread::sleep_ms(1000);
+std::thread::sleep(std::time::Duration::from_secs(1));
 
 // will clear the previous text and put this new text
 static_text.eprint("new text").unwrap();
-std::thread::sleep_ms(1000);
+std::thread::sleep(std::time::Duration::from_secs(1));
 
 // or get and output the text manually
-if let Some(text) = static_text.render("new text") {
+if let Some(text) = static_text.render("updated text") {
   eprint!("{}", text);
-  std::thread::sleep_ms(1000);
+  std::thread::sleep(std::time::Duration::from_secs(1));
 }
 
 // clear out the previous text
@@ -63,10 +63,10 @@ console_static_text = { version = "...", features = ["sized"] }
 Then you can use the `new_sized` function, which will get the console size automatically:
 
 ```rs
-let mut static_text = ConsoleStaticText::new_sized();
+let mut static_text = ConsoleStaticText::new_sized().unwrap();
 
 static_text.eprint("initial\ntext").unwrap();
-std::thread::sleep_ms(1000);
+std::thread::sleep(std::time::Duration::from_secs(1));
 
 static_text.eprint("next text").unwrap();
 ```
