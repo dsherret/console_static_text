@@ -26,11 +26,11 @@ fn main() {
       // now output everything in one go
       std::io::stderr().write_all(new_text.as_bytes()).unwrap();
     } else {
-      static_text.eprint(&i.to_string());
+      static_text.eprint(&i.to_string()).unwrap();
     }
 
     std::thread::sleep(Duration::from_millis(30));
   }
 
-  static_text.eprint_clear();
+  static_text.eprint_clear().unwrap();
 }

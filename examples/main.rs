@@ -16,7 +16,7 @@ pub fn main() {
     let size = static_text.console_size();
     let mut sleep_ms = 120;
 
-    if last_size.is_some() && size != last_size.unwrap() {
+    if last_size.is_some_and(|s| size != s) {
       // debounce when resizing
       sleep_ms = 200;
     } else {
@@ -25,7 +25,11 @@ pub fn main() {
         "Some example text that will span multiple ",
         "lines when the terminal width is small enough.\n"
       ));
-      text.push_str(&render_progress_bar(count % 100, 100, size.cols.unwrap()));
+      text.push_str(&render_progress_bar(
+        count % 100,
+        100,
+        size.cols.unwrap_or(80),
+      ));
       static_text.eprint_with_size(&text, size).unwrap();
     }
 

@@ -95,10 +95,8 @@ pub fn main() {
 
 /// Renders the draw state
 fn render(state: &DrawState) -> Vec<TextItem<'_>> {
-  let mut items = Vec::new();
-
   // display the question message
-  items.push(TextItem::new(&state.message));
+  let mut items = vec![TextItem::new(&state.message)];
 
   // now render each item, showing a `>` beside the active index
   for (i, item_text) in state.items.iter().enumerate() {

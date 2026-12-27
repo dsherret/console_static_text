@@ -14,13 +14,13 @@ fn main() {
     let mut delay_ms = 60;
     let current_size = static_text.console_size();
 
-    if last_size.is_some() && last_size.unwrap() != current_size {
+    if last_size.is_some_and(|s| s != current_size) {
       // debounce while the user is resizing
       delay_ms = 200;
     } else {
       // this will not update the console when the size hasn't
       // changed since the output should be the same
-      static_text.eprint_with_size(&text, current_size);
+      static_text.eprint_with_size(&text, current_size).unwrap();
     }
 
     std::thread::sleep(Duration::from_millis(delay_ms));

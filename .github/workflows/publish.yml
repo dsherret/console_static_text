@@ -15,7 +15,6 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v6
-      - run: rustup update stable && rustup default stable
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
       - run: cargo publish
