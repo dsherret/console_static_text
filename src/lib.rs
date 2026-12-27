@@ -69,16 +69,6 @@ struct Line {
   pub text: String,
 }
 
-impl Line {
-  pub fn new(text: String) -> Self {
-    Self {
-      // measure the line width each time in order to not include trailing whitespace
-      char_width: UnicodeWidthStr::width(strip_ansi_codes(&text).as_ref()),
-      text,
-    }
-  }
-}
-
 // A line described as a sequence of borrowed segments from the source text
 // plus a hanging-indent prefix. We defer allocating the final `String` until
 // we know the line will actually be displayed — items above the console
@@ -135,7 +125,7 @@ pub struct ConsoleSize {
 pub struct ConsoleStaticText {
   console_size: Box<dyn (Fn() -> ConsoleSize) + Send + 'static>,
   last_lines: Vec<Line>,
-  last_size: ConsoleSize,
+  last_size: Option<ConsoleSize>,
   keep_cursor_zero_column: bool,
 }
 
@@ -155,10 +145,7 @@ impl ConsoleStaticText {
     Self {
       console_size: Box::new(console_size),
       last_lines: Vec::new(),
-      last_size: ConsoleSize {
-        cols: None,
-        rows: None,
-      },
+      last_size: None,
       keep_cursor_zero_column: true,
     }
   }
@@ -207,7 +194,11 @@ impl ConsoleStaticText {
     &mut self,
     size: ConsoleSize,
   ) -> Option<String> {
+    if self.last_lines.is_empty() {
+      return None;
+    }
     let last_lines = self.get_last_lines(size);
+    self.last_size = Some(size);
     if !last_lines.is_empty() {
       let mut text = VTS_MOVE_TO_ZERO_COL.to_string();
       let move_up_count = last_lines.len() - 1;
@@ -285,104 +276,109 @@ impl ConsoleStaticText {
     text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
     size: ConsoleSize,
   ) -> Option<String> {
-    let is_terminal_different_size = size != self.last_size;
+    let is_terminal_different_size = self.last_size != Some(size);
     let last_lines = self.get_last_lines(size);
     let new_lines = render_items(text_items, size);
-    // new_lines are already wrapped to the terminal width and truncated
-    // to the height by render_items, so we only need to ANSI-strip the
-    // text to mirror what raw_render_last_items would produce.
-    let last_lines_for_new_lines: Vec<Line> = new_lines
-      .iter()
-      .map(|line| Line {
-        char_width: line.char_width,
-        text: strip_ansi_codes(&line.text).into_owned(),
-      })
-      .collect();
-    let result =
-      if !are_collections_equal(&last_lines, &last_lines_for_new_lines) {
-        let mut text = String::new();
+    let result = if new_lines.is_empty() {
+      None
+    } else if is_terminal_different_size
+      || !are_collections_equal(&last_lines, &new_lines)
+    {
+      let mut text = String::new();
+      text.push_str(VTS_MOVE_TO_ZERO_COL);
+      if last_lines.len() > 1 {
+        text.push_str(&vts_move_up(last_lines.len() - 1));
+      }
+      if is_terminal_different_size {
+        text.push_str(VTS_CLEAR_CURSOR_DOWN);
+      }
+      for (i, new_line) in new_lines.iter().enumerate() {
+        if i > 0 {
+          text.push_str("\r\n");
+        }
+        text.push_str(&new_line.text);
+        if !is_terminal_different_size
+          && size.cols.is_none_or(|w| new_line.char_width < w as usize)
+          && let Some(last_line) = last_lines.get(i)
+          && last_line.char_width > new_line.char_width
+        {
+          text.push_str(VTS_CLEAR_UNTIL_NEWLINE);
+        }
+      }
+      if !is_terminal_different_size && last_lines.len() > new_lines.len() {
+        text.push_str(&vts_move_down(1));
+        text.push_str(VTS_CLEAR_CURSOR_DOWN);
+        text.push_str(&vts_move_up(1));
+      }
+      if self.keep_cursor_zero_column {
         text.push_str(VTS_MOVE_TO_ZERO_COL);
-        if last_lines.len() > 1 {
-          text.push_str(&vts_move_up(last_lines.len() - 1));
-        }
-        if is_terminal_different_size {
-          text.push_str(VTS_CLEAR_CURSOR_DOWN);
-        }
-        for (i, new_line) in new_lines.iter().enumerate() {
-          if i > 0 {
-            text.push_str("\r\n");
-          }
-          text.push_str(&new_line.text);
-          if !is_terminal_different_size
-            && let Some(last_line) = last_lines.get(i)
-            && last_line.char_width > new_line.char_width
-          {
-            text.push_str(VTS_CLEAR_UNTIL_NEWLINE);
-          }
-        }
-        if last_lines.len() > new_lines.len() {
-          text.push_str(&vts_move_down(1));
-          text.push_str(VTS_CLEAR_CURSOR_DOWN);
-          text.push_str(&vts_move_up(1));
-        }
-        if self.keep_cursor_zero_column {
-          text.push_str(VTS_MOVE_TO_ZERO_COL);
-        }
-        Some(text)
-      } else {
-        None
-      };
-    self.last_lines = last_lines_for_new_lines;
-    self.last_size = size;
+      }
+      Some(text)
+    } else {
+      None
+    };
+    self.last_lines = new_lines;
+    self.last_size = Some(size);
     result
   }
 
   fn get_last_lines(&mut self, size: ConsoleSize) -> Vec<Line> {
-    if size == self.last_size {
+    if self.last_lines.is_empty() {
+      Vec::new()
+    } else if self.last_size == Some(size) {
       std::mem::take(&mut self.last_lines)
     } else {
-      // render the last text with the current terminal width
-      let line_texts = self
-        .last_lines
-        .drain(..)
-        .map(|l| l.text)
-        .collect::<Vec<_>>();
-      let text = line_texts.join("\n");
-      raw_render_last_items(&text, size)
+      // render each stored line with the current terminal width
+      raw_render_last_items(self.last_lines.drain(..), size)
     }
   }
 }
 
-fn raw_render_last_items(text: &str, size: ConsoleSize) -> Vec<Line> {
+fn raw_render_last_items(
+  last_lines: impl Iterator<Item = Line>,
+  size: ConsoleSize,
+) -> Vec<Line> {
   let mut lines = Vec::new();
-  let text = strip_ansi_codes(text);
   if let Some(terminal_width) = size.cols.map(|c| c as usize) {
-    for line in text.split('\n') {
+    for raw_line in last_lines {
+      let line = strip_ansi_codes(&raw_line.text);
       if line.is_empty() {
-        lines.push(Line::new(String::new()));
+        lines.push(Line {
+          char_width: 0,
+          text: String::new(),
+        });
         continue;
       }
       let mut count = 0;
       let mut current_line = String::new();
       for c in line.chars() {
-        if let Some(width) = unicode_width::UnicodeWidthChar::width(c) {
-          if count + width > terminal_width {
-            lines.push(Line::new(current_line));
-            current_line = c.to_string();
-            count = width;
-          } else {
-            count += width;
-            current_line.push(c);
-          }
+        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if width > 0 && count + width > terminal_width && count > 0 {
+          lines.push(Line {
+            char_width: count,
+            text: current_line,
+          });
+          current_line = c.to_string();
+          count = width;
+        } else {
+          count += width;
+          current_line.push(c);
         }
       }
       if !current_line.is_empty() {
-        lines.push(Line::new(current_line));
+        lines.push(Line {
+          char_width: count,
+          text: current_line,
+        });
       }
     }
   } else {
-    for line in text.split('\n') {
-      lines.push(Line::new(line.to_string()));
+    for raw_line in last_lines {
+      let line = strip_ansi_codes(&raw_line.text);
+      lines.push(Line {
+        char_width: UnicodeWidthStr::width(line.as_ref()),
+        text: line.into_owned(),
+      });
     }
   }
   truncate_lines_height(lines, size)
@@ -430,9 +426,12 @@ fn render_items<'a>(
   rev_lines.reverse();
   let lines = rev_lines;
 
-  // ensure there's always 1 line
-  if lines.is_empty() {
-    vec![Line::new(String::new())]
+  // ensure there's always 1 line unless height is 0
+  if lines.is_empty() && terminal_height != Some(0) {
+    vec![Line {
+      char_width: 0,
+      text: String::new(),
+    }]
   } else {
     lines
   }
@@ -812,5 +811,123 @@ mod test {
     assert!(result.contains("line 999"));
     assert!(!result.contains("line 996"));
     assert!(!result.contains("line 0"));
+  }
+
+  #[test]
+  fn rerenders_on_ansi_only_changes() {
+    let mut tester = Tester::new();
+    let result = tester.render("\x1b[31mhi\x1b[0m").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~\x1b[31mhi\x1b[0m~MOVE0~");
+    assert_eq!(tester.render("\x1b[31mhi\x1b[0m"), None);
+
+    let result = tester.render("\x1b[32mhi\x1b[0m").unwrap();
+    assert_eq!(result, "~MOVE0~\x1b[32mhi\x1b[0m~MOVE0~");
+  }
+
+  #[test]
+  fn clear_on_empty_or_repeated_returns_none() {
+    let mut tester = Tester::new();
+    assert_eq!(tester.render_clear(), None);
+    assert_eq!(tester.render_clear(), None);
+
+    let result = tester.render("hi").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~hi~MOVE0~");
+
+    // clear after resize updates last_size so later clears/redraws stay clean
+    tester.set_cols(Some(20));
+    let result = tester.render_clear().unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~");
+    assert_eq!(tester.render_clear(), None);
+
+    let result = tester.render("next").unwrap();
+    assert_eq!(result, "~MOVE0~next~MOVE0~");
+  }
+
+  #[test]
+  fn redraws_on_resize_without_redundant_trailing_clear() {
+    let mut tester = Tester::new();
+    let result = tester.render("123456").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~123456~MOVE0~");
+
+    // narrowing redraws even when re-wrapped last_lines matches new_lines
+    tester.set_cols(Some(3));
+    let result = tester.render("123456").unwrap();
+    assert_eq!(result, "~MOVE0~~CUP1~~CLEAR_CDOWN~123\r\n456~MOVE0~");
+
+    // widening shrinks line count: CLEAR_CDOWN clears below without CDOWN1/CUP1
+    tester.set_cols(Some(10));
+    let result = tester.render("123456").unwrap();
+    assert_eq!(result, "~MOVE0~~CUP1~~CLEAR_CDOWN~123456~MOVE0~");
+
+    // shrinking rows redraws visible window
+    tester.set_rows(Some(2));
+    let result = tester.render("a\nb\nc").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~b\r\nc~MOVE0~");
+  }
+
+  #[test]
+  fn resize_preserves_control_only_lines_and_handles_narrow_wide_chars() {
+    let mut tester = Tester::new();
+    tester.set_cols(None);
+    tester.set_rows(None);
+    let result = tester.render("a\n\t\nb").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~a\r\n\t\r\nb~MOVE0~");
+
+    // resizing from cols: None to Some must still account for all 3 lines
+    tester.set_cols(Some(10));
+    let result = tester.render_clear().unwrap();
+    assert_eq!(result, "~MOVE0~~CUP2~~CLEAR_CDOWN~");
+
+    // wide char (even with leading zero-width char) resized to cols: 1 must not
+    // emit a phantom leading blank line
+    tester.set_cols(Some(10));
+    tester.render("\u{200b}あ").unwrap();
+    tester.set_cols(Some(1));
+    let result = tester.render_clear().unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~");
+
+    // unterminated OSC on one line must not swallow later lines on resize
+    tester.set_cols(Some(10));
+    tester.render("\x1b]0;title\na\nb").unwrap();
+    tester.set_cols(Some(20));
+    let result = tester.render_clear().unwrap();
+    assert_eq!(result, "~MOVE0~~CUP2~~CLEAR_CDOWN~");
+  }
+
+  #[test]
+  fn handles_zero_rows_consistently() {
+    let mut tester = Tester::new();
+    tester.set_rows(Some(0));
+    assert_eq!(tester.render("hello"), None);
+    assert_eq!(tester.render_clear(), None);
+
+    tester.set_rows(Some(5));
+    let result = tester.render("a\nb").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~a\r\nb~MOVE0~");
+
+    tester.set_rows(Some(0));
+    assert_eq!(tester.render("a\nb"), None);
+
+    // clear at rows: 0 updates last_size so returning to non-zero rows clears
+    tester.set_rows(Some(5));
+    tester.render("hello").unwrap();
+    tester.set_rows(Some(0));
+    assert_eq!(tester.render_clear(), None);
+    tester.set_rows(Some(5));
+    let result = tester.render("x").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~x~MOVE0~");
+  }
+
+  #[test]
+  fn does_not_emit_clear_until_newline_at_full_terminal_width() {
+    let size = ConsoleSize {
+      cols: Some(1),
+      rows: Some(5),
+    };
+    let mut s = ConsoleStaticText::new(move || size);
+    // line 1 has width-2 char overflowing 1-col terminal, then width-1 char
+    s.render_with_size("aあ", size).unwrap();
+    let result = s.render_with_size("ab", size).unwrap();
+    assert!(!result.contains(VTS_CLEAR_UNTIL_NEWLINE));
   }
 }
