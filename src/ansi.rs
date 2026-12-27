@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use unicode_width::UnicodeWidthChar;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnsiToken {
   pub range: Range<usize>,
@@ -8,7 +10,7 @@ pub struct AnsiToken {
 }
 
 pub fn strip_ansi_codes(text: &str) -> Cow<'_, str> {
-  if !text.bytes().any(is_ground_escape_byte) {
+  if !has_escape_byte(text) {
     return Cow::Borrowed(text);
   }
   let mut final_text = String::with_capacity(text.len());
@@ -77,6 +79,81 @@ pub(crate) fn escape_len(text: &str) -> usize {
     b'P' | b'X' | b'^' | b'_' => st_string_len(bytes, i + 1),
     _ => esc_seq_len(bytes, i),
   }
+}
+
+pub(crate) fn visible_width(text: &str) -> usize {
+  let bytes = text.as_bytes();
+  if let Some(first_special) =
+    bytes.iter().position(|&b| b.wrapping_sub(0x20) >= 0x5f)
+  {
+    let rest = &text[first_special..];
+    if !has_escape_byte(rest) {
+      return first_special + plain_char_width(rest);
+    }
+    let mut width = first_special;
+    for_each_token(rest, |token| {
+      let chunk = &rest[token.range];
+      if !token.is_escape {
+        width += plain_char_width(chunk);
+      } else if chunk == "\u{1b}[1C" {
+        width += 1;
+      }
+    });
+    width
+  } else {
+    bytes.len()
+  }
+}
+
+#[inline]
+fn plain_char_width(text: &str) -> usize {
+  text
+    .chars()
+    .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+    .sum()
+}
+
+/// Returns `Some(width)` if the visible width of `text` is `<= max_width`, or
+/// `None` as soon as the width exceeds `max_width`.
+pub(crate) fn bounded_visible_width(
+  text: &str,
+  max_width: usize,
+) -> Option<usize> {
+  let bytes = text.as_bytes();
+  let mut i = 0;
+  let mut width = 0;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if b.wrapping_sub(0x20) < 0x5f {
+      width += 1;
+      if width > max_width {
+        return None;
+      }
+      i += 1;
+    } else if is_ground_escape_byte(b) {
+      let len = if b == 0x1b { escape_len(&text[i..]) } else { 1 };
+      if &text[i..i + len] == "\u{1b}[1C" {
+        width += 1;
+        if width > max_width {
+          return None;
+        }
+      }
+      i += len;
+    } else {
+      let c = text[i..].chars().next().unwrap();
+      width += UnicodeWidthChar::width(c).unwrap_or(0);
+      if width > max_width {
+        return None;
+      }
+      i += c.len_utf8();
+    }
+  }
+  Some(width)
+}
+
+#[inline]
+pub(crate) fn has_escape_byte(text: &str) -> bool {
+  text.bytes().any(is_ground_escape_byte)
 }
 
 #[inline]
@@ -352,6 +429,37 @@ mod test {
   fn should_convert_single_cursor_right_to_space() {
     assert_eq!(strip_ansi_codes("a\x1b[1Cb"), "a b");
     assert_eq!(strip_ansi_codes("a\x1b[2Cb"), "ab");
+  }
+
+  #[test]
+  fn should_compute_visible_and_bounded_width() {
+    assert_eq!(super::visible_width("hello"), 5);
+    assert_eq!(super::visible_width("\x1b[32mhello\x1b[0m"), 5);
+    assert_eq!(super::visible_width("a\x1b[1Cb"), 3);
+    assert_eq!(super::visible_width("あいう"), 6);
+    assert_eq!(super::visible_width("\x1b[31mあ\x1b[1Cい\x1b[0m"), 5);
+
+    assert_eq!(super::bounded_visible_width("hello", 5), Some(5));
+    assert_eq!(super::bounded_visible_width("hello", 4), None);
+    assert_eq!(
+      super::bounded_visible_width("\x1b[32mhello\x1b[0m", 5),
+      Some(5)
+    );
+    assert_eq!(
+      super::bounded_visible_width("\x1b[32mhello\x1b[0m", 4),
+      None
+    );
+    assert_eq!(super::bounded_visible_width("a\x1b[1Cb", 3), Some(3));
+    assert_eq!(super::bounded_visible_width("a\x1b[1Cb", 2), None);
+    assert_eq!(super::bounded_visible_width("あいう", 6), Some(6));
+    assert_eq!(super::bounded_visible_width("あいう", 5), None);
+    assert_eq!(super::bounded_visible_width("a\x07b", 2), Some(2));
+    assert_eq!(super::bounded_visible_width("", 0), Some(0));
+    assert_eq!(super::bounded_visible_width("\x1b[31m", 0), Some(0));
+    assert_eq!(super::bounded_visible_width("\x1b[1C", 0), None);
+    assert_eq!(super::bounded_visible_width("a", 0), None);
+    assert_eq!(super::bounded_visible_width("\t\r\x7f", 0), Some(0));
+    assert_eq!(super::visible_width("\t\r\x7f"), 0);
   }
 
   #[test]
