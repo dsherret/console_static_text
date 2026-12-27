@@ -114,6 +114,10 @@ impl<'a> PendingLine<'a> {
   fn has_content(&self) -> bool {
     !self.segments.is_empty() || self.indent > 0
   }
+
+  fn has_visible_content(&self) -> bool {
+    self.char_width > self.indent
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,13 +465,12 @@ fn render_text_to_pending<'a>(
     return Vec::new();
   }
 
+  let had_trailing_lf = text.ends_with('\n');
   let paragraphs: Vec<&'a str> = text.split_terminator('\n').collect();
-  // paragraph i was preceded by `\n` in the source when i > 0; when it's a
-  // middle/early paragraph the trailing `\r` belongs to a CRLF pair and must
-  // be trimmed so it doesn't leak into the rendered line
+  // strip the '\r' of any CRLF pair while keeping a lone trailing '\r'
   let paragraph_at = |i: usize| -> &'a str {
     let p = paragraphs[i];
-    if i + 1 < paragraphs.len() {
+    if i + 1 < paragraphs.len() || had_trailing_lf {
       p.strip_suffix('\r').unwrap_or(p)
     } else {
       p
@@ -521,6 +524,12 @@ fn wrap_paragraph<'a>(
   hanging_indent: usize,
   terminal_width: usize,
 ) -> Vec<PendingLine<'a>> {
+  let hanging_indent = if hanging_indent >= terminal_width {
+    0
+  } else {
+    hanging_indent
+  };
+  let half_available_width = (terminal_width - hanging_indent) / 2;
   let mut lines: Vec<PendingLine<'a>> = Vec::new();
   let mut current_line = PendingLine::new(0);
   let mut line_width: usize = 0;
@@ -531,61 +540,97 @@ fn wrap_paragraph<'a>(
       WordToken::Word(word) => {
         let word_width =
           UnicodeWidthStr::width(strip_ansi_codes(word).as_ref());
-        let is_word_longer_than_half_line =
-          hanging_indent + word_width > (terminal_width / 2);
+        let is_word_longer_than_half_line = word_width > half_available_width;
         if is_word_longer_than_half_line {
-          // flush pending whitespace if it still fits on the line
-          if let Some(ws) = pending_whitespace.take()
-            && line_width < terminal_width
-          {
+          let first_width = first_visible_width(word);
+          if line_width + first_width > terminal_width {
+            if current_line.has_visible_content() {
+              lines.push(std::mem::replace(
+                &mut current_line,
+                PendingLine::new(hanging_indent),
+              ));
+              line_width = hanging_indent;
+            } else {
+              line_width = current_line.char_width;
+            }
+            pending_whitespace = None;
+          } else if let Some(ws) = pending_whitespace.take() {
             let ws_width = visible_whitespace_width(ws);
             current_line.push_segment(ws, ws_width);
           }
           // break the word at char boundaries across multiple lines,
-          // preserving ANSI escapes as zero-width segments
-          for ansi_token in ansi::tokenize(word) {
-            let chunk = &word[ansi_token.range.clone()];
+          // preserving ANSI escapes as zero-width segments (except \x1b[1C)
+          ansi::for_each_token(word, |ansi_token| {
+            let chunk = &word[ansi_token.range];
             if ansi_token.is_escape {
-              current_line.push_segment(chunk, 0);
-              continue;
+              if chunk == "\u{1b}[1C" {
+                if line_width + 1 > terminal_width
+                  && current_line.has_visible_content()
+                {
+                  lines.push(std::mem::replace(
+                    &mut current_line,
+                    PendingLine::new(hanging_indent),
+                  ));
+                  line_width = hanging_indent;
+                }
+                current_line.push_segment(chunk, 1);
+                line_width += 1;
+              } else {
+                current_line.push_segment(chunk, 0);
+              }
+              return;
             }
             let mut seg_start = 0;
             let mut seg_width = 0;
             let mut byte_pos = 0;
             for c in chunk.chars() {
               let c_len = c.len_utf8();
-              if let Some(char_width) =
-                unicode_width::UnicodeWidthChar::width(c)
+              let char_width =
+                unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+              if char_width > 0
+                && line_width + char_width > terminal_width
+                && (seg_width > 0 || current_line.has_visible_content())
               {
-                if line_width + char_width > terminal_width {
-                  if byte_pos > seg_start {
-                    current_line
-                      .push_segment(&chunk[seg_start..byte_pos], seg_width);
-                  }
-                  lines.push(std::mem::replace(
-                    &mut current_line,
-                    PendingLine::new(hanging_indent),
-                  ));
-                  line_width = hanging_indent;
-                  seg_start = byte_pos;
-                  seg_width = 0;
+                if byte_pos > seg_start {
+                  current_line
+                    .push_segment(&chunk[seg_start..byte_pos], seg_width);
                 }
-                line_width += char_width;
-                seg_width += char_width;
+                lines.push(std::mem::replace(
+                  &mut current_line,
+                  PendingLine::new(hanging_indent),
+                ));
+                line_width = hanging_indent;
+                seg_start = byte_pos;
+                seg_width = 0;
               }
+              line_width += char_width;
+              seg_width += char_width;
               byte_pos += c_len;
             }
             if byte_pos > seg_start {
               current_line.push_segment(&chunk[seg_start..byte_pos], seg_width);
             }
+          });
+        } else if word_width == 0 {
+          if line_width > terminal_width {
+            pending_whitespace = None;
+            line_width = current_line.char_width;
+          } else if let Some(ws) = pending_whitespace.take() {
+            let ws_width = visible_whitespace_width(ws);
+            current_line.push_segment(ws, ws_width);
           }
+          current_line.push_segment(word, 0);
         } else {
           if line_width + word_width > terminal_width {
-            lines.push(std::mem::replace(
-              &mut current_line,
-              PendingLine::new(hanging_indent),
-            ));
-            line_width = hanging_indent;
+            if current_line.has_visible_content() {
+              lines.push(std::mem::replace(
+                &mut current_line,
+                PendingLine::new(hanging_indent),
+              ));
+              line_width = hanging_indent;
+            } else {
+              line_width = current_line.char_width;
+            }
             pending_whitespace = None;
           }
           if let Some(ws) = pending_whitespace.take() {
@@ -612,6 +657,30 @@ fn wrap_paragraph<'a>(
     lines.push(current_line);
   }
   lines
+}
+
+fn first_visible_width(word: &str) -> usize {
+  let mut first = 0;
+  ansi::for_each_token(word, |token| {
+    if first > 0 {
+      return;
+    }
+    let chunk = &word[token.range];
+    if token.is_escape {
+      if chunk == "\u{1b}[1C" {
+        first = 1;
+      }
+      return;
+    }
+    for c in chunk.chars() {
+      let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+      if width > 0 {
+        first = width;
+        break;
+      }
+    }
+  });
+  first
 }
 
 fn visible_whitespace_width(s: &str) -> usize {
@@ -929,5 +998,149 @@ mod test {
     s.render_with_size("aあ", size).unwrap();
     let result = s.render_with_size("ab", size).unwrap();
     assert!(!result.contains(VTS_CLEAR_UNTIL_NEWLINE));
+  }
+
+  #[test]
+  fn strips_trailing_crlf_without_leaking_cr() {
+    let mut tester = Tester::new();
+    tester.render("0123456789").unwrap();
+    let result = tester.render("hi\r\n").unwrap();
+    assert_eq!(result, "~MOVE0~hi~CLEAR_UNTIL_NEWLINE~~MOVE0~");
+
+    let mut tester = Tester::new();
+    let result = tester.render("a\r\nb\r\n").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~a\r\nb~MOVE0~");
+
+    // cols: None also strips trailing CRLF
+    let mut tester = Tester::new();
+    tester.set_cols(None);
+    let result = tester.render("hi\r\n").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~hi~MOVE0~");
+
+    // lone trailing \r without \n is preserved
+    let mut tester = Tester::new();
+    let result = tester.render("hi\r").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~hi\r~MOVE0~");
+  }
+
+  #[test]
+  fn counts_cursor_right_escape_width_in_long_words() {
+    let mut tester = Tester::new();
+    // 11 visible columns ("abcde fghij") must wrap at 10 cols
+    let result = tester.render("abcde\x1b[1Cfghij").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~abcde\x1b[1Cfghi\r\nj~MOVE0~");
+
+    // 7 visible columns ("01234 5") followed by 6-col text must clear col 6
+    let mut tester = Tester::new();
+    tester.render("01234\x1b[1C5").unwrap();
+    let result = tester.render("abcdef").unwrap();
+    assert_eq!(result, "~MOVE0~abcdef~CLEAR_UNTIL_NEWLINE~~MOVE0~");
+  }
+
+  #[test]
+  fn hanging_indent_clamps_and_wraps_words_by_remaining_width() {
+    let size = ConsoleSize {
+      cols: Some(10),
+      rows: Some(10),
+    };
+    let mut s = ConsoleStaticText::new(move || size);
+
+    // indent >= cols falls back to 0 instead of overflowing every line
+    let items = [TextItem::with_hanging_indent("0123456789abc", 10)];
+    let result = s.render_items_with_size(items.iter(), size).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}0123456789\r\nabc{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // indent = 4 leaves 6 cols: short word "dd" wraps without splitting
+    let mut s = ConsoleStaticText::new(move || size);
+    let items = [TextItem::with_hanging_indent("aa bb cc dd", 4)];
+    let result = s.render_items_with_size(items.iter(), size).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}aa bb cc\r\n    dd{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+  }
+
+  #[test]
+  fn narrow_width_wide_chars_combining_marks_and_leading_whitespace() {
+    // cols == 0 and wide chars at cols == 1 must not emit a leading blank line
+    let mut tester = Tester::new();
+    tester.set_cols(Some(0));
+    let result = tester.render("ab").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~a\r\nb~MOVE0~");
+
+    let mut tester = Tester::new();
+    tester.set_cols(Some(1));
+    let result = tester.render("あい").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~あ\r\nい~MOVE0~");
+
+    // combining mark must stay attached to its base char even when overflowing
+    let size = ConsoleSize {
+      cols: Some(4),
+      rows: Some(10),
+    };
+    let mut s = ConsoleStaticText::new(move || size);
+    let items = [TextItem::with_hanging_indent("0123日\u{0301}a", 3)];
+    let result = s.render_items_with_size(items.iter(), size).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}0123\r\n   日\u{0301}\r\n   a{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // leading whitespace wider than line must not emit a phantom blank line
+    let size = ConsoleSize {
+      cols: Some(10),
+      rows: Some(10),
+    };
+    let mut s = ConsoleStaticText::new(move || size);
+    let items = [TextItem::with_hanging_indent("         hi", 2)];
+    let result = s.render_items_with_size(items.iter(), size).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}hi{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+  }
+
+  #[test]
+  fn long_word_does_not_leak_trailing_space_or_strand_leading_escapes() {
+    // wide CJK long word must not leave a trailing space on the previous line
+    let mut tester = Tester::new();
+    let result = tester.render("01234567 あいう").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~01234567\r\nあいう~MOVE0~");
+
+    // opening ANSI escape stays attached to the wrapped word on the next line
+    let mut tester = Tester::new();
+    let result = tester.render("012345678 \x1b[41mabcdef\x1b[0m").unwrap();
+    assert_eq!(
+      result,
+      "~MOVE0~~CLEAR_CDOWN~012345678\r\n\x1b[41mabcdef\x1b[0m~MOVE0~"
+    );
+
+    // zero-width ANSI-only word after trailing space does not wrap to new line
+    let mut tester = Tester::new();
+    let result = tester.render("0123456789 \x1b[0m").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~0123456789\x1b[0m~MOVE0~");
+
+    // ANSI escape containing spaces is not split across lines
+    let mut tester = Tester::new();
+    let result = tester.render("\x1b]0;hello world\x07ok").unwrap();
+    assert_eq!(
+      result,
+      "~MOVE0~~CLEAR_CDOWN~\x1b]0;hello world\x07ok~MOVE0~"
+    );
   }
 }

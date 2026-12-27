@@ -79,17 +79,22 @@ fn find_whitespace_run_end(text: &str) -> usize {
 }
 
 fn find_word_boundary(text: &str) -> Option<usize> {
-  let mut chars = text.char_indices().peekable();
-  while let Some((index, c)) = chars.next() {
+  let bytes = text.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == 0x1b {
+      i += crate::ansi::escape_len(&text[i..]);
+      continue;
+    }
+    let c = text[i..].chars().next().unwrap();
     match c {
-      '\n' => return Some(index),
-      '\r' if chars.peek().map(|(_, c)| *c) == Some('\n') => {
-        return Some(index);
-      }
+      '\n' => return Some(i),
+      '\r' if bytes.get(i + 1) == Some(&b'\n') => return Some(i),
       '\r' => {} // don't bother with \r only newlines... skip
-      c if c.is_whitespace() => return Some(index),
+      c if c.is_whitespace() => return Some(i),
       _ => {}
     }
+    i += c.len_utf8();
   }
   None
 }
@@ -192,5 +197,32 @@ mod tokenize_tests {
   fn tokenize_words_single_rune_character() {
     let result = tokenize_words("⌘");
     assert_eq!(result.collect::<Vec<_>>(), [WordToken::Word("⌘"),]);
+  }
+
+  #[test]
+  fn tokenize_words_preserves_spaces_inside_ansi_escapes() {
+    assert_eq!(
+      tokenize_words("\x1b[2 qhello world").collect::<Vec<_>>(),
+      [
+        WordToken::Word("\x1b[2 qhello"),
+        WordToken::WhiteSpace(" "),
+        WordToken::Word("world"),
+      ]
+    );
+    assert_eq!(
+      tokenize_words(
+        "\x1b]8;;https://example.com/a b\x07hello world\x1b]8;;\x07"
+      )
+      .collect::<Vec<_>>(),
+      [
+        WordToken::Word("\x1b]8;;https://example.com/a b\x07hello"),
+        WordToken::WhiteSpace(" "),
+        WordToken::Word("world\x1b]8;;\x07"),
+      ]
+    );
+    assert_eq!(
+      tokenize_words("\x1b]0;hello world\x07ok").collect::<Vec<_>>(),
+      [WordToken::Word("\x1b]0;hello world\x07ok")]
+    );
   }
 }
