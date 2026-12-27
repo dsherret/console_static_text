@@ -4,8 +4,7 @@ use std::io::Write;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 
-use ansi::strip_ansi_codes;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::UnicodeWidthChar;
 use word::WordToken;
 use word::tokenize_words;
 
@@ -20,22 +19,13 @@ const VTS_CLEAR_CURSOR_DOWN: &str = concat!(
   "\x1B[J",  // clear cursor down
 );
 const VTS_CLEAR_UNTIL_NEWLINE: &str = "\x1B[K";
-
-fn vts_move_up(count: usize) -> String {
-  if count == 0 {
-    String::new()
-  } else {
-    format!("\x1B[{}A", count)
-  }
-}
-
-fn vts_move_down(count: usize) -> String {
-  if count == 0 {
-    String::new()
-  } else {
-    format!("\x1B[{}B", count)
-  }
-}
+const VTS_CLEAR_BELOW_LINE: &str = concat!(
+  "\x1B[1B", // move down 1 line
+  "\x1B[2K", // clear current line
+  "\x1B[J",  // clear cursor down
+  "\x1B[1A", // move back up 1 line
+);
+const MAX_RENDER_BUF_CAP: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextItem<'a> {
@@ -67,10 +57,412 @@ impl<'a> TextItem<'a> {
   }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Line {
-  pub char_width: usize,
-  pub text: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleSize {
+  pub cols: Option<u16>,
+  pub rows: Option<u16>,
+}
+
+pub struct ConsoleStaticText {
+  console_size: Box<dyn (Fn() -> ConsoleSize) + Send + 'static>,
+  state: RenderState,
+  render_buf: String,
+}
+
+impl std::fmt::Debug for ConsoleStaticText {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ConsoleStaticText")
+      .field("last_lines", &self.state.last_lines)
+      .field("last_size", &self.state.last_size)
+      .field(
+        "keep_cursor_zero_column",
+        &self.state.keep_cursor_zero_column,
+      )
+      .finish_non_exhaustive()
+  }
+}
+
+impl ConsoleStaticText {
+  pub fn new(
+    console_size: impl (Fn() -> ConsoleSize) + Send + 'static,
+  ) -> Self {
+    Self {
+      console_size: Box::new(console_size),
+      state: RenderState {
+        last_lines: LastLines::default(),
+        last_size: None,
+        keep_cursor_zero_column: true,
+      },
+      render_buf: String::new(),
+    }
+  }
+
+  /// Gets a `ConsoleStaticText` that knows how to get the console size.
+  ///
+  /// Returns `None` when stderr is not a tty or the console size can't be
+  /// retrieved from stderr.
+  #[cfg(feature = "sized")]
+  pub fn new_sized() -> Option<Self> {
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr())
+      || console::size().is_none()
+    {
+      None
+    } else {
+      Some(Self::new(|| {
+        console::size().unwrap_or(ConsoleSize {
+          cols: None,
+          rows: None,
+        })
+      }))
+    }
+  }
+
+  /// Keeps the cursor at the zero column.
+  pub fn keep_cursor_zero_column(&mut self, value: bool) {
+    self.state.keep_cursor_zero_column = value;
+  }
+
+  pub fn console_size(&self) -> ConsoleSize {
+    (self.console_size)()
+  }
+
+  pub fn eprint_clear(&mut self) -> std::io::Result<()> {
+    self.eprint_clear_with_size(self.console_size())
+  }
+
+  pub fn eprint_clear_with_size(
+    &mut self,
+    size: ConsoleSize,
+  ) -> std::io::Result<()> {
+    if self.state.last_lines.is_empty() {
+      return Ok(());
+    }
+    self.render_buf.clear();
+    if self.state.write_render_clear(size, &mut self.render_buf) {
+      std::io::stderr().write_all(self.render_buf.as_bytes())?;
+    }
+    self.state.last_lines.clear();
+    self.state.last_size = Some(size);
+    Ok(())
+  }
+
+  pub fn render_clear(&mut self) -> Option<String> {
+    let size = self.console_size();
+    self.render_clear_with_size(size)
+  }
+
+  pub fn render_clear_with_size(
+    &mut self,
+    size: ConsoleSize,
+  ) -> Option<String> {
+    if self.state.last_lines.is_empty() {
+      return None;
+    }
+    let mut text = String::new();
+    let emitted = self.state.write_render_clear(size, &mut text);
+    self.state.last_lines.clear();
+    self.state.last_size = Some(size);
+    if emitted { Some(text) } else { None }
+  }
+
+  pub fn eprint(&mut self, new_text: &str) -> std::io::Result<()> {
+    self.eprint_with_size(new_text, self.console_size())
+  }
+
+  pub fn eprint_with_size(
+    &mut self,
+    new_text: &str,
+    size: ConsoleSize,
+  ) -> std::io::Result<()> {
+    if new_text.is_empty() {
+      self.eprint_clear_with_size(size)
+    } else {
+      self.eprint_items_with_size([TextItem::new(new_text)].iter(), size)
+    }
+  }
+
+  pub fn render(&mut self, new_text: &str) -> Option<String> {
+    self.render_with_size(new_text, self.console_size())
+  }
+
+  pub fn render_with_size(
+    &mut self,
+    new_text: &str,
+    size: ConsoleSize,
+  ) -> Option<String> {
+    if new_text.is_empty() {
+      self.render_clear_with_size(size)
+    } else {
+      self.render_items_with_size([TextItem::new(new_text)].iter(), size)
+    }
+  }
+
+  pub fn eprint_items<'a>(
+    &mut self,
+    text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
+  ) -> std::io::Result<()> {
+    self.eprint_items_with_size(text_items, self.console_size())
+  }
+
+  pub fn eprint_items_with_size<'a>(
+    &mut self,
+    text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
+    size: ConsoleSize,
+  ) -> std::io::Result<()> {
+    let new_lines = render_items(text_items, size);
+    self.render_buf.clear();
+    let emitted = self.state.write_render_items(
+      new_lines.as_slice(),
+      size,
+      &mut self.render_buf,
+    );
+    if emitted {
+      let result = std::io::stderr().write_all(self.render_buf.as_bytes());
+      self.render_buf.clear();
+      if self.render_buf.capacity() > MAX_RENDER_BUF_CAP {
+        self.render_buf.shrink_to(MAX_RENDER_BUF_CAP);
+      }
+      result?;
+      self.state.commit_items(new_lines.as_slice(), size);
+    } else if new_lines.is_empty() {
+      self.state.last_lines.clear();
+      self.state.last_size = Some(size);
+    }
+    Ok(())
+  }
+
+  pub fn render_items<'a>(
+    &mut self,
+    text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
+  ) -> Option<String> {
+    self.render_items_with_size(text_items, self.console_size())
+  }
+
+  pub fn render_items_with_size<'a>(
+    &mut self,
+    text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
+    size: ConsoleSize,
+  ) -> Option<String> {
+    let new_lines = render_items(text_items, size);
+    let mut text = String::new();
+    let emitted =
+      self
+        .state
+        .write_render_items(new_lines.as_slice(), size, &mut text);
+    if emitted {
+      self.state.commit_items(new_lines.as_slice(), size);
+      Some(text)
+    } else {
+      if new_lines.is_empty() {
+        self.state.last_lines.clear();
+        self.state.last_size = Some(size);
+      }
+      None
+    }
+  }
+}
+
+struct RenderState {
+  last_lines: LastLines,
+  last_size: Option<ConsoleSize>,
+  keep_cursor_zero_column: bool,
+}
+
+impl RenderState {
+  fn write_render_clear(&self, size: ConsoleSize, out: &mut String) -> bool {
+    let last_line_count = if self.last_size == Some(size) {
+      self.last_lines.len()
+    } else {
+      resized_line_count(&self.last_lines, size)
+    };
+    if last_line_count == 0 {
+      return false;
+    }
+    let move_up_count = last_line_count - 1;
+    let cap = VTS_MOVE_TO_ZERO_COL.len()
+      + vts_move_up_len(move_up_count)
+      + VTS_CLEAR_CURSOR_DOWN.len();
+    out.reserve(cap);
+    out.push_str(VTS_MOVE_TO_ZERO_COL);
+    push_vts_move_up(out, move_up_count);
+    out.push_str(VTS_CLEAR_CURSOR_DOWN);
+    true
+  }
+
+  fn write_render_items(
+    &self,
+    new_lines: &[PendingLine<'_>],
+    size: ConsoleSize,
+    out: &mut String,
+  ) -> bool {
+    if new_lines.is_empty() {
+      return false;
+    }
+    let is_terminal_different_size = self.last_size != Some(size);
+    if !is_terminal_different_size && self.last_lines.equals_pending(new_lines)
+    {
+      return false;
+    }
+
+    let last_line_count = if is_terminal_different_size {
+      resized_line_count(&self.last_lines, size)
+    } else {
+      self.last_lines.len()
+    };
+    let move_up_count = last_line_count.saturating_sub(1);
+    let mut cap = VTS_MOVE_TO_ZERO_COL.len() + vts_move_up_len(move_up_count);
+    if is_terminal_different_size {
+      cap += VTS_CLEAR_CURSOR_DOWN.len();
+    }
+    cap += new_lines.len().saturating_sub(1) * 2;
+    for (i, new_line) in new_lines.iter().enumerate() {
+      cap += new_line.byte_len();
+      if !is_terminal_different_size
+        && size.cols.is_none_or(|w| new_line.char_width < w as usize)
+        && i < self.last_lines.len()
+        && self.last_lines.char_width(i) > new_line.char_width
+      {
+        cap += VTS_CLEAR_UNTIL_NEWLINE.len();
+      }
+    }
+    if !is_terminal_different_size && last_line_count > new_lines.len() {
+      cap += VTS_CLEAR_BELOW_LINE.len();
+    }
+    if self.keep_cursor_zero_column {
+      cap += VTS_MOVE_TO_ZERO_COL.len();
+    }
+    out.reserve(cap);
+
+    out.push_str(VTS_MOVE_TO_ZERO_COL);
+    push_vts_move_up(out, move_up_count);
+    if is_terminal_different_size {
+      out.push_str(VTS_CLEAR_CURSOR_DOWN);
+    }
+    for (i, new_line) in new_lines.iter().enumerate() {
+      if i > 0 {
+        out.push_str("\r\n");
+      }
+      new_line.write_to(out);
+      if !is_terminal_different_size
+        && size.cols.is_none_or(|w| new_line.char_width < w as usize)
+        && i < self.last_lines.len()
+        && self.last_lines.char_width(i) > new_line.char_width
+      {
+        out.push_str(VTS_CLEAR_UNTIL_NEWLINE);
+      }
+    }
+    if !is_terminal_different_size && last_line_count > new_lines.len() {
+      out.push_str(VTS_CLEAR_BELOW_LINE);
+    }
+    if self.keep_cursor_zero_column {
+      out.push_str(VTS_MOVE_TO_ZERO_COL);
+    }
+    true
+  }
+
+  fn commit_items(&mut self, new_lines: &[PendingLine<'_>], size: ConsoleSize) {
+    self.last_lines.replace_with_pending(new_lines);
+    self.last_size = Some(size);
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LineMeta {
+  start: usize,
+  end: usize,
+  char_width: usize,
+}
+
+#[derive(Default)]
+struct LastLines {
+  buf: String,
+  lines: Vec<LineMeta>,
+}
+
+impl std::fmt::Debug for LastLines {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    struct DebugLine<'a> {
+      char_width: usize,
+      text: &'a str,
+    }
+
+    impl std::fmt::Debug for DebugLine<'_> {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Line")
+          .field("char_width", &self.char_width)
+          .field("text", &self.text)
+          .finish()
+      }
+    }
+
+    let mut list = f.debug_list();
+    for meta in &self.lines {
+      list.entry(&DebugLine {
+        char_width: meta.char_width,
+        text: &self.buf[meta.start..meta.end],
+      });
+    }
+    list.finish()
+  }
+}
+
+impl LastLines {
+  fn is_empty(&self) -> bool {
+    self.lines.is_empty()
+  }
+
+  fn len(&self) -> usize {
+    self.lines.len()
+  }
+
+  fn line_str(&self, index: usize) -> &str {
+    let meta = self.lines[index];
+    &self.buf[meta.start..meta.end]
+  }
+
+  fn char_width(&self, index: usize) -> usize {
+    self.lines[index].char_width
+  }
+
+  fn clear(&mut self) {
+    self.buf.clear();
+    self.lines.clear();
+  }
+
+  fn equals_pending(&self, new_lines: &[PendingLine<'_>]) -> bool {
+    if self.lines.len() != new_lines.len() {
+      return false;
+    }
+    for (meta, pl) in self.lines.iter().zip(new_lines.iter()) {
+      if meta.char_width != pl.char_width
+        || (meta.end - meta.start) != pl.byte_len()
+      {
+        return false;
+      }
+      if !pl.eq_str(&self.buf[meta.start..meta.end]) {
+        return false;
+      }
+    }
+    true
+  }
+
+  fn replace_with_pending(&mut self, new_lines: &[PendingLine<'_>]) {
+    self.buf.clear();
+    self.lines.clear();
+    let total_bytes: usize = new_lines.iter().map(PendingLine::byte_len).sum();
+    self.buf.reserve(total_bytes);
+    self.lines.reserve(new_lines.len());
+    for pl in new_lines {
+      let start = self.buf.len();
+      pl.write_to(&mut self.buf);
+      let end = self.buf.len();
+      self.lines.push(LineMeta {
+        start,
+        end,
+        char_width: pl.char_width,
+      });
+    }
+  }
 }
 
 enum LineSegments {
@@ -81,8 +473,8 @@ enum LineSegments {
 
 // A line described as borrowed byte ranges within its source paragraph plus a
 // hanging-indent prefix. Contiguous ranges coalesce into a single span so most
-// lines allocate no `Vec`, and final `String` materialization is deferred until
-// a line survives height truncation.
+// lines allocate no `Vec`, and output bytes are written directly without
+// per-line `String` allocations.
 struct PendingLine<'a> {
   source: &'a str,
   indent: usize,
@@ -133,23 +525,50 @@ impl<'a> PendingLine<'a> {
     self.char_width += visible_width;
   }
 
-  fn into_line(self) -> Line {
-    let mut text = String::with_capacity(self.indent + self.total_bytes);
-    push_spaces(&mut text, self.indent);
-    match self.segments {
+  fn byte_len(&self) -> usize {
+    self.indent + self.total_bytes
+  }
+
+  fn write_to(&self, out: &mut String) {
+    push_spaces(out, self.indent);
+    match &self.segments {
       LineSegments::Empty => {}
       LineSegments::Single(range) => {
-        text.push_str(&self.source[range]);
+        out.push_str(&self.source[range.clone()]);
       }
       LineSegments::Multiple(ranges) => {
         for range in ranges {
-          text.push_str(&self.source[range]);
+          out.push_str(&self.source[range.clone()]);
         }
       }
     }
-    Line {
-      char_width: self.char_width,
-      text,
+  }
+
+  fn eq_str(&self, expected: &str) -> bool {
+    if expected.len() != self.byte_len() {
+      return false;
+    }
+    let bytes = expected.as_bytes();
+    if self.indent > 0 && !bytes[..self.indent].iter().all(|&b| b == b' ') {
+      return false;
+    }
+    let mut rest = &bytes[self.indent..];
+    match &self.segments {
+      LineSegments::Empty => rest.is_empty(),
+      LineSegments::Single(range) => {
+        rest == &self.source.as_bytes()[range.clone()]
+      }
+      LineSegments::Multiple(ranges) => {
+        let src = self.source.as_bytes();
+        for range in ranges {
+          let seg = &src[range.clone()];
+          if !rest.starts_with(seg) {
+            return false;
+          }
+          rest = &rest[seg.len()..];
+        }
+        rest.is_empty()
+      }
     }
   }
 
@@ -162,287 +581,82 @@ impl<'a> PendingLine<'a> {
   }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConsoleSize {
-  pub cols: Option<u16>,
-  pub rows: Option<u16>,
-}
-
-pub struct ConsoleStaticText {
-  console_size: Box<dyn (Fn() -> ConsoleSize) + Send + 'static>,
-  last_lines: Vec<Line>,
-  last_size: Option<ConsoleSize>,
-  keep_cursor_zero_column: bool,
-}
-
-impl std::fmt::Debug for ConsoleStaticText {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("ConsoleStaticText")
-      .field("last_lines", &self.last_lines)
-      .field("last_size", &self.last_size)
-      .field("keep_cursor_zero_column", &self.keep_cursor_zero_column)
-      .finish_non_exhaustive()
+fn resized_line_count(last_lines: &LastLines, size: ConsoleSize) -> usize {
+  if last_lines.is_empty() || size.rows == Some(0) {
+    return 0;
   }
-}
+  let max_rows = size.rows.map(|r| r as usize);
+  let Some(terminal_width) = size.cols.map(|c| c as usize) else {
+    return max_rows.map_or(last_lines.len(), |m| last_lines.len().min(m));
+  };
 
-impl ConsoleStaticText {
-  pub fn new(
-    console_size: impl (Fn() -> ConsoleSize) + Send + 'static,
-  ) -> Self {
-    Self {
-      console_size: Box::new(console_size),
-      last_lines: Vec::new(),
-      last_size: None,
-      keep_cursor_zero_column: true,
-    }
-  }
-
-  /// Gets a `ConsoleStaticText` that knows how to get the console size.
-  ///
-  /// Returns `None` when stderr is not a tty or the console size can't be
-  /// retrieved from stderr.
-  #[cfg(feature = "sized")]
-  pub fn new_sized() -> Option<Self> {
-    if !std::io::IsTerminal::is_terminal(&std::io::stderr())
-      || console::size().is_none()
-    {
-      None
+  let mut total = 0;
+  for i in 0..last_lines.len() {
+    let raw = last_lines.line_str(i);
+    if terminal_width > 0 && !ansi::has_escape_byte(raw) {
+      if last_lines.char_width(i) <= terminal_width {
+        total += 1;
+      } else if raw.bytes().all(|b| b.wrapping_sub(0x20) < 0x5f) {
+        total += raw.len().div_ceil(terminal_width);
+      } else {
+        total += count_plain_wrapped_rows(raw, terminal_width);
+      }
     } else {
-      Some(Self::new(|| {
-        console::size().unwrap_or(ConsoleSize {
-          cols: None,
-          rows: None,
-        })
-      }))
-    }
-  }
-
-  /// Keeps the cursor at the zero column.
-  pub fn keep_cursor_zero_column(&mut self, value: bool) {
-    self.keep_cursor_zero_column = value;
-  }
-
-  pub fn console_size(&self) -> ConsoleSize {
-    (self.console_size)()
-  }
-
-  pub fn eprint_clear(&mut self) -> std::io::Result<()> {
-    self.eprint_clear_with_size(self.console_size())
-  }
-
-  pub fn eprint_clear_with_size(
-    &mut self,
-    size: ConsoleSize,
-  ) -> std::io::Result<()> {
-    if let Some(text) = self.render_clear_with_size(size) {
-      std::io::stderr().write_all(text.as_bytes())?;
-    }
-    Ok(())
-  }
-
-  pub fn render_clear(&mut self) -> Option<String> {
-    let size = self.console_size();
-    self.render_clear_with_size(size)
-  }
-
-  pub fn render_clear_with_size(
-    &mut self,
-    size: ConsoleSize,
-  ) -> Option<String> {
-    if self.last_lines.is_empty() {
-      return None;
-    }
-    let last_lines = self.get_last_lines(size);
-    self.last_size = Some(size);
-    if !last_lines.is_empty() {
-      let mut text = VTS_MOVE_TO_ZERO_COL.to_string();
-      let move_up_count = last_lines.len() - 1;
-      if move_up_count > 0 {
-        text.push_str(&vts_move_up(move_up_count));
-      }
-      text.push_str(VTS_CLEAR_CURSOR_DOWN);
-      Some(text)
-    } else {
-      None
-    }
-  }
-
-  pub fn eprint(&mut self, new_text: &str) -> std::io::Result<()> {
-    if let Some(text) = self.render(new_text) {
-      std::io::stderr().write_all(text.as_bytes())?;
-    }
-    Ok(())
-  }
-
-  pub fn eprint_with_size(
-    &mut self,
-    new_text: &str,
-    size: ConsoleSize,
-  ) -> std::io::Result<()> {
-    if let Some(text) = self.render_with_size(new_text, size) {
-      std::io::stderr().write_all(text.as_bytes())?;
-    }
-    Ok(())
-  }
-
-  pub fn render(&mut self, new_text: &str) -> Option<String> {
-    self.render_with_size(new_text, self.console_size())
-  }
-
-  pub fn render_with_size(
-    &mut self,
-    new_text: &str,
-    size: ConsoleSize,
-  ) -> Option<String> {
-    if new_text.is_empty() {
-      self.render_clear_with_size(size)
-    } else {
-      self.render_items_with_size([TextItem::new(new_text)].iter(), size)
-    }
-  }
-
-  pub fn eprint_items<'a>(
-    &mut self,
-    text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
-  ) -> std::io::Result<()> {
-    self.eprint_items_with_size(text_items, self.console_size())
-  }
-
-  pub fn eprint_items_with_size<'a>(
-    &mut self,
-    text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
-    size: ConsoleSize,
-  ) -> std::io::Result<()> {
-    if let Some(text) = self.render_items_with_size(text_items, size) {
-      std::io::stderr().write_all(text.as_bytes())?;
-    }
-    Ok(())
-  }
-
-  pub fn render_items<'a>(
-    &mut self,
-    text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
-  ) -> Option<String> {
-    self.render_items_with_size(text_items, self.console_size())
-  }
-
-  pub fn render_items_with_size<'a>(
-    &mut self,
-    text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
-    size: ConsoleSize,
-  ) -> Option<String> {
-    let is_terminal_different_size = self.last_size != Some(size);
-    let last_lines = self.get_last_lines(size);
-    let new_lines = render_items(text_items, size);
-    let result = if new_lines.is_empty() {
-      None
-    } else if is_terminal_different_size
-      || !are_collections_equal(&last_lines, &new_lines)
-    {
-      let mut text = String::new();
-      text.push_str(VTS_MOVE_TO_ZERO_COL);
-      if last_lines.len() > 1 {
-        text.push_str(&vts_move_up(last_lines.len() - 1));
-      }
-      if is_terminal_different_size {
-        text.push_str(VTS_CLEAR_CURSOR_DOWN);
-      }
-      for (i, new_line) in new_lines.iter().enumerate() {
-        if i > 0 {
-          text.push_str("\r\n");
-        }
-        text.push_str(&new_line.text);
-        if !is_terminal_different_size
-          && size.cols.is_none_or(|w| new_line.char_width < w as usize)
-          && let Some(last_line) = last_lines.get(i)
-          && last_line.char_width > new_line.char_width
-        {
-          text.push_str(VTS_CLEAR_UNTIL_NEWLINE);
-        }
-      }
-      if !is_terminal_different_size && last_lines.len() > new_lines.len() {
-        text.push_str(&vts_move_down(1));
-        text.push_str(VTS_CLEAR_CURSOR_DOWN);
-        text.push_str(&vts_move_up(1));
-      }
-      if self.keep_cursor_zero_column {
-        text.push_str(VTS_MOVE_TO_ZERO_COL);
-      }
-      Some(text)
-    } else {
-      None
-    };
-    self.last_lines = new_lines;
-    self.last_size = Some(size);
-    result
-  }
-
-  fn get_last_lines(&mut self, size: ConsoleSize) -> Vec<Line> {
-    if self.last_lines.is_empty() {
-      Vec::new()
-    } else if self.last_size == Some(size) {
-      std::mem::take(&mut self.last_lines)
-    } else {
-      // render each stored line with the current terminal width
-      raw_render_last_items(self.last_lines.drain(..), size)
-    }
-  }
-}
-
-fn raw_render_last_items(
-  last_lines: impl Iterator<Item = Line>,
-  size: ConsoleSize,
-) -> Vec<Line> {
-  let mut lines = Vec::new();
-  if let Some(terminal_width) = size.cols.map(|c| c as usize) {
-    for raw_line in last_lines {
-      let line = strip_ansi_codes(&raw_line.text);
-      if line.is_empty() {
-        lines.push(Line {
-          char_width: 0,
-          text: String::new(),
-        });
-        continue;
-      }
       let mut count = 0;
-      let mut current_line = String::new();
-      for c in line.chars() {
-        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if width > 0 && count + width > terminal_width && count > 0 {
-          lines.push(Line {
-            char_width: count,
-            text: current_line,
-          });
-          current_line = c.to_string();
-          count = width;
-        } else {
-          count += width;
-          current_line.push(c);
+      let mut rows = 1;
+      ansi::for_each_token(raw, |token| {
+        let chunk = &raw[token.range];
+        if token.is_escape {
+          if chunk == "\u{1b}[1C" {
+            if count + 1 > terminal_width && count > 0 {
+              rows += 1;
+              count = 1;
+            } else {
+              count += 1;
+            }
+          }
+          return;
         }
-      }
-      if !current_line.is_empty() {
-        lines.push(Line {
-          char_width: count,
-          text: current_line,
-        });
-      }
-    }
-  } else {
-    for raw_line in last_lines {
-      let line = strip_ansi_codes(&raw_line.text);
-      lines.push(Line {
-        char_width: UnicodeWidthStr::width(line.as_ref()),
-        text: line.into_owned(),
+        for c in chunk.chars() {
+          let width = UnicodeWidthChar::width(c).unwrap_or(0);
+          if width > 0 && count + width > terminal_width && count > 0 {
+            rows += 1;
+            count = width;
+          } else {
+            count += width;
+          }
+        }
       });
+      total += rows;
+    }
+    if let Some(m) = max_rows
+      && total >= m
+    {
+      return m;
     }
   }
-  truncate_lines_height(lines, size)
+  total
+}
+
+fn count_plain_wrapped_rows(text: &str, terminal_width: usize) -> usize {
+  let mut count = 0;
+  let mut rows = 1;
+  for c in text.chars() {
+    let width = UnicodeWidthChar::width(c).unwrap_or(0);
+    if width > 0 && count + width > terminal_width && count > 0 {
+      rows += 1;
+      count = width;
+    } else {
+      count += width;
+    }
+  }
+  rows
 }
 
 fn render_items<'a>(
   text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
   size: ConsoleSize,
-) -> Vec<Line> {
+) -> Vec<PendingLine<'a>> {
   let terminal_width = size.cols.map(|c| c as usize);
   let terminal_height = size.rows.map(|c| c as usize);
 
@@ -450,7 +664,7 @@ fn render_items<'a>(
   // rendering work we'd immediately truncate away. accumulate lines
   // in reverse, stopping once we've filled the console height.
   let mut iter = text_items.rev().peekable();
-  let mut rev_lines: Vec<Line> = match terminal_height {
+  let mut rev_lines: Vec<PendingLine<'a>> = match terminal_height {
     Some(h) if iter.peek().is_some() => Vec::with_capacity(h.min(64)),
     _ => Vec::new(),
   };
@@ -477,30 +691,15 @@ fn render_items<'a>(
     );
   }
   rev_lines.reverse();
-  let lines = rev_lines;
 
   // ensure there's always 1 line unless height is 0
-  if lines.is_empty() && terminal_height != Some(0) {
-    vec![Line {
-      char_width: 0,
-      text: String::new(),
-    }]
-  } else {
-    lines
+  if rev_lines.is_empty() && terminal_height != Some(0) {
+    rev_lines.push(PendingLine::new("", 0));
   }
+  rev_lines
 }
 
-fn truncate_lines_height(mut lines: Vec<Line>, size: ConsoleSize) -> Vec<Line> {
-  if let Some(terminal_height) = size.rows.map(|c| c as usize)
-    && lines.len() > terminal_height
-  {
-    let cutoff_index = lines.len() - terminal_height;
-    lines.drain(..cutoff_index);
-  }
-  lines
-}
-
-// appends rendered lines for a single text item directly into `rev_lines` in
+// appends pending lines for a single text item directly into `rev_lines` in
 // bottom-up order, iterating paragraphs lazily from the end so skipped
 // paragraphs above the visible window are never scanned or wrapped
 fn render_text_into<'a>(
@@ -508,7 +707,7 @@ fn render_text_into<'a>(
   hanging_indent: usize,
   terminal_width: Option<usize>,
   terminal_height: Option<usize>,
-  rev_lines: &mut Vec<Line>,
+  rev_lines: &mut Vec<PendingLine<'a>>,
   para_buf: &mut VecDeque<PendingLine<'a>>,
 ) {
   if text.is_empty() || terminal_height.is_some_and(|h| rev_lines.len() >= h) {
@@ -526,37 +725,46 @@ fn render_text_into<'a>(
 
     match terminal_width {
       None => {
-        let width = ansi::visible_width(p);
-        rev_lines.push(Line {
-          char_width: width,
-          text: p.to_string(),
-        });
+        let mut pl = PendingLine::new(p, 0);
+        if !p.is_empty() {
+          pl.push_range(0..p.len(), ansi::visible_width(p));
+        }
+        rev_lines.push(pl);
       }
       Some(terminal_width) => {
         let remaining =
           terminal_height.and_then(|h| NonZeroUsize::new(h - rev_lines.len()));
         para_buf.clear();
-        wrap_paragraph_into(
+        let last_line = wrap_paragraph_into(
           p,
           hanging_indent,
           terminal_width,
           remaining,
           para_buf,
         );
-        if para_buf.is_empty() {
-          // an empty or whitespace-only paragraph still occupies one line
-          rev_lines.push(Line {
-            char_width: 0,
-            text: String::new(),
-          });
-        } else {
-          while let Some(pl) = para_buf.pop_back() {
-            rev_lines.push(pl.into_line());
-            if let Some(h) = terminal_height
-              && rev_lines.len() >= h
-            {
-              para_buf.clear();
-              return;
+        match last_line {
+          None if para_buf.is_empty() => {
+            // an empty or whitespace-only paragraph still occupies one line
+            rev_lines.push(PendingLine::new("", 0));
+          }
+          last_line => {
+            if let Some(pl) = last_line {
+              rev_lines.push(pl);
+              if let Some(h) = terminal_height
+                && rev_lines.len() >= h
+              {
+                para_buf.clear();
+                return;
+              }
+            }
+            while let Some(pl) = para_buf.pop_back() {
+              rev_lines.push(pl);
+              if let Some(h) = terminal_height
+                && rev_lines.len() >= h
+              {
+                para_buf.clear();
+                return;
+              }
             }
           }
         }
@@ -571,23 +779,27 @@ fn render_text_into<'a>(
   }
 }
 
+// wraps a single paragraph, placing any completed wrapped lines in `lines`
+// (capped at `max_lines - 1`) and returning the final line so unwrapped
+// paragraphs never touch `lines`
 fn wrap_paragraph_into<'a>(
   text: &'a str,
   hanging_indent: usize,
   terminal_width: usize,
   max_lines: Option<NonZeroUsize>,
   lines: &mut VecDeque<PendingLine<'a>>,
-) {
+) -> Option<PendingLine<'a>> {
   let trimmed = text.trim_end_matches(' ');
   if trimmed.len() <= terminal_width
     && trimmed.bytes().all(|b| b.wrapping_sub(0x20) < 0x5f)
   {
-    if !trimmed.is_empty() {
+    return if trimmed.is_empty() {
+      None
+    } else {
       let mut pl = PendingLine::new(text, 0);
       pl.push_range(0..trimmed.len(), trimmed.len());
-      lines.push_back(pl);
-    }
-    return;
+      Some(pl)
+    };
   }
 
   let hanging_indent = if hanging_indent >= terminal_width {
@@ -748,7 +960,9 @@ fn wrap_paragraph_into<'a>(
   }
 
   if current_line.has_content() {
-    push_bounded(lines, current_line, max_lines);
+    Some(current_line)
+  } else {
+    None
   }
 }
 
@@ -874,10 +1088,15 @@ fn push_bounded<'a>(
   line: PendingLine<'a>,
   max_lines: Option<NonZeroUsize>,
 ) {
-  if let Some(max) = max_lines
-    && lines.len() >= max.get()
-  {
-    lines.pop_front();
+  if let Some(max) = max_lines {
+    // caller keeps `current_line` separately, so `lines` holds at most max - 1
+    let max_prev = max.get() - 1;
+    if max_prev == 0 {
+      return;
+    }
+    if lines.len() >= max_prev {
+      lines.pop_front();
+    }
   }
   lines.push_back(line);
 }
@@ -931,8 +1150,21 @@ fn push_spaces(out: &mut String, mut count: usize) {
   }
 }
 
-fn are_collections_equal<T: PartialEq>(a: &[T], b: &[T]) -> bool {
-  a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a == b)
+fn push_vts_move_up(out: &mut String, count: usize) {
+  if count == 1 {
+    out.push_str("\x1B[1A");
+  } else if count > 1 {
+    use std::fmt::Write;
+    let _ = write!(out, "\x1B[{}A", count);
+  }
+}
+
+fn vts_move_up_len(count: usize) -> usize {
+  if count == 0 {
+    0
+  } else {
+    3 + count.ilog10() as usize + 1
+  }
 }
 
 #[cfg(test)]
@@ -946,8 +1178,22 @@ mod test {
   use crate::VTS_CLEAR_CURSOR_DOWN;
   use crate::VTS_CLEAR_UNTIL_NEWLINE;
   use crate::VTS_MOVE_TO_ZERO_COL;
-  use crate::vts_move_down;
-  use crate::vts_move_up;
+
+  fn vts_move_up(count: usize) -> String {
+    if count == 0 {
+      String::new()
+    } else {
+      format!("\x1B[{}A", count)
+    }
+  }
+
+  fn vts_move_down(count: usize) -> String {
+    if count == 0 {
+      String::new()
+    } else {
+      format!("\x1B[{}B", count)
+    }
+  }
 
   fn test_mappings() -> Vec<(String, String)> {
     let mut mappings = Vec::new();
@@ -1473,5 +1719,72 @@ mod test {
         VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
       )
     );
+  }
+
+  #[test]
+  fn handles_many_visible_rows_and_resize_counts() {
+    let size = ConsoleSize {
+      cols: Some(20),
+      rows: Some(40),
+    };
+    let mut s = ConsoleStaticText::new(move || size);
+    let items: Vec<TextItem> = (0..40)
+      .map(|i| TextItem::new_owned(format!("row {:02}", i)))
+      .collect();
+    let result = s.render_items_with_size(items.iter(), size).unwrap();
+    assert!(result.contains("row 00"));
+    assert!(result.contains("row 39"));
+    // steady-state identical render returns None
+    assert_eq!(s.render_items_with_size(items.iter(), size), None);
+    // multi-digit move-up count (40 rows -> CUP39)
+    let clear = s.render_clear_with_size(size).unwrap();
+    assert_eq!(
+      clear,
+      format!(
+        "{}{}{}",
+        VTS_MOVE_TO_ZERO_COL,
+        vts_move_up(39),
+        VTS_CLEAR_CURSOR_DOWN,
+      )
+    );
+
+    // resize with ANSI \x1b[1C and non-ASCII wrapping counts rows accurately
+    let mut s = ConsoleStaticText::new(|| ConsoleSize {
+      cols: Some(10),
+      rows: Some(10),
+    });
+    s.render_with_size(
+      "a\x1b[1Cb\nあいう",
+      ConsoleSize {
+        cols: Some(10),
+        rows: Some(10),
+      },
+    )
+    .unwrap();
+    // cols: 2 wraps "a b" into 2 rows and "あいう" into 3 rows -> 5 rows (CUP4)
+    let clear = s
+      .render_clear_with_size(ConsoleSize {
+        cols: Some(2),
+        rows: Some(10),
+      })
+      .unwrap();
+    assert!(clear.contains(&vts_move_up(4)));
+
+    // resized row count is capped at size.rows (5 rows capped to 3 -> CUP2)
+    s.render_with_size(
+      "a\x1b[1Cb\nあいう",
+      ConsoleSize {
+        cols: Some(10),
+        rows: Some(10),
+      },
+    )
+    .unwrap();
+    let clear = s
+      .render_clear_with_size(ConsoleSize {
+        cols: Some(2),
+        rows: Some(3),
+      })
+      .unwrap();
+    assert!(clear.contains(&vts_move_up(2)));
   }
 }
