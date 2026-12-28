@@ -599,7 +599,10 @@ fn resized_line_count(last_lines: &LastLines, size: ConsoleSize) -> usize {
       } else if raw.bytes().all(|b| b.wrapping_sub(0x20) < 0x5f) {
         total += raw.len().div_ceil(terminal_width);
       } else {
-        total += count_plain_wrapped_rows(raw, terminal_width);
+        let mut count = 0;
+        let mut rows = 1;
+        advance_wrapped_plain_chunk(raw, terminal_width, &mut count, &mut rows);
+        total += rows;
       }
     } else {
       let mut count = 0;
@@ -617,15 +620,12 @@ fn resized_line_count(last_lines: &LastLines, size: ConsoleSize) -> usize {
           }
           return;
         }
-        for c in chunk.chars() {
-          let width = UnicodeWidthChar::width(c).unwrap_or(0);
-          if width > 0 && count + width > terminal_width && count > 0 {
-            rows += 1;
-            count = width;
-          } else {
-            count += width;
-          }
-        }
+        advance_wrapped_plain_chunk(
+          chunk,
+          terminal_width,
+          &mut count,
+          &mut rows,
+        );
       });
       total += rows;
     }
@@ -638,19 +638,29 @@ fn resized_line_count(last_lines: &LastLines, size: ConsoleSize) -> usize {
   total
 }
 
-fn count_plain_wrapped_rows(text: &str, terminal_width: usize) -> usize {
-  let mut count = 0;
-  let mut rows = 1;
-  for c in text.chars() {
-    let width = UnicodeWidthChar::width(c).unwrap_or(0);
-    if width > 0 && count + width > terminal_width && count > 0 {
-      rows += 1;
-      count = width;
+fn advance_wrapped_plain_chunk(
+  chunk: &str,
+  terminal_width: usize,
+  count: &mut usize,
+  rows: &mut usize,
+) {
+  for c in chunk.chars() {
+    if c == '\t' {
+      // clamp tabs at the right margin without shrinking past an already
+      // overflowing column (e.g. cols: 0 or wide char at cols: 1)
+      if *count < terminal_width {
+        *count = (*count + ansi::tab_advance(*count)).min(terminal_width);
+      }
     } else {
-      count += width;
+      let width = UnicodeWidthChar::width(c).unwrap_or(0);
+      if width > 0 && *count + width > terminal_width && *count > 0 {
+        *rows += 1;
+        *count = width;
+      } else {
+        *count += width;
+      }
     }
   }
-  rows
 }
 
 fn render_items<'a>(
@@ -947,7 +957,7 @@ fn wrap_paragraph_into<'a>(
         }
       }
       WordToken::WhiteSpace(ws) => {
-        let ws_width = visible_whitespace_width(ws);
+        let ws_width = visible_whitespace_width(ws, line_width);
         pending_whitespace = Some((token_range, ws_width));
         line_width += ws_width;
       }
@@ -1130,13 +1140,19 @@ fn first_visible_width(word: &str) -> usize {
   first
 }
 
-fn visible_whitespace_width(s: &str) -> usize {
-  if s.is_ascii() {
+fn visible_whitespace_width(s: &str, start_col: usize) -> usize {
+  if s.is_ascii() && !s.as_bytes().contains(&b'\t') {
     return s.len();
   }
-  s.chars()
-    .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(1))
-    .sum()
+  let mut col = start_col;
+  for c in s.chars() {
+    if c == '\t' {
+      col += ansi::tab_advance(col);
+    } else {
+      col += UnicodeWidthChar::width(c).unwrap_or(1);
+    }
+  }
+  col - start_col
 }
 
 fn push_spaces(out: &mut String, mut count: usize) {
@@ -1786,5 +1802,72 @@ mod test {
       })
       .unwrap();
     assert!(clear.contains(&vts_move_up(2)));
+  }
+
+  #[test]
+  fn expands_tab_stops_consistently_across_wrap_unbounded_and_resize() {
+    // "a\tb" occupies 9 cols ("a" + 7 + "b"), so replacing with 4 cols clears
+    let mut tester = Tester::new();
+    let result = tester.render("a\tb").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~a\tb~MOVE0~");
+    let result = tester.render("1234").unwrap();
+    assert_eq!(result, "~MOVE0~1234~CLEAR_UNTIL_NEWLINE~~MOVE0~");
+
+    // "a\t\tb" reaches col 16 > 10, so "b" wraps onto line 2
+    let mut tester = Tester::new();
+    let result = tester.render("a\t\tb").unwrap();
+    assert_eq!(result, "~MOVE0~~CLEAR_CDOWN~a\r\nb~MOVE0~");
+
+    // cols: None also expands tabs so shorter replacement emits clear-to-eol
+    let mut tester = Tester::new();
+    tester.set_cols(None);
+    tester.render("a\tb").unwrap();
+    let result = tester.render("1234").unwrap();
+    assert_eq!(result, "~MOVE0~1234~CLEAR_UNTIL_NEWLINE~~MOVE0~");
+
+    // hanging indent shifts column before tab stop (indent 4 + "a" = col 5 ->
+    // tab advances 3 to col 8, "b" reaches col 9 <= 10)
+    let size = ConsoleSize {
+      cols: Some(10),
+      rows: Some(10),
+    };
+    let mut s = ConsoleStaticText::new(move || size);
+    let items = [TextItem::with_hanging_indent("0123456789 a\tb", 4)];
+    let result = s.render_items_with_size(items.iter(), size).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}0123456789\r\n    a\tb{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // resize "a\tb" (9 cols) from cols: 10 to cols: 8 wraps "b" onto row 2
+    let mut tester = Tester::new();
+    tester.render("a\tb").unwrap();
+    tester.set_cols(Some(8));
+    let clear = tester.render_clear().unwrap();
+    assert_eq!(clear, "~MOVE0~~CUP1~~CLEAR_CDOWN~");
+
+    // resize "a\tb" to cols: 6 clamps tab at right margin (2 rows, not 3)
+    let mut tester = Tester::new();
+    tester.render("a\tb").unwrap();
+    tester.set_cols(Some(6));
+    let clear = tester.render_clear().unwrap();
+    assert_eq!(clear, "~MOVE0~~CUP1~~CLEAR_CDOWN~");
+
+    // ANSI-styled line with tab also wraps accurately on resize
+    let mut tester = Tester::new();
+    tester.render("\x1b[32ma\x1b[0m\tb").unwrap();
+    tester.set_cols(Some(8));
+    let clear = tester.render_clear().unwrap();
+    assert_eq!(clear, "~MOVE0~~CUP1~~CLEAR_CDOWN~");
+
+    // tab at cols: 0 does not reset count and hide subsequent wraps
+    let mut tester = Tester::new();
+    tester.render("a\tb").unwrap();
+    tester.set_cols(Some(0));
+    let clear = tester.render_clear().unwrap();
+    assert_eq!(clear, "~MOVE0~~CUP1~~CLEAR_CDOWN~");
   }
 }
