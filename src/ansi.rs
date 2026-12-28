@@ -160,6 +160,83 @@ pub(crate) fn has_escape_byte(text: &str) -> bool {
   text.bytes().any(is_ground_escape_byte)
 }
 
+/// Appends the active CSI SGR sequences from `text` since the last full reset.
+pub(crate) fn collect_active_sgr<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+  if !text.contains('\x1b') {
+    return;
+  }
+  for_each_token(text, |token| {
+    if !token.is_escape {
+      return;
+    }
+    let esc = &text[token.range];
+    let Some(params) = sgr_params(esc) else {
+      return;
+    };
+    if params.is_empty() {
+      out.clear();
+      return;
+    }
+    let mut has_reset = false;
+    let mut has_style_after_reset = false;
+    let mut iter = params.split(';').peekable();
+    while let Some(param) = iter.next() {
+      let has_colon = param.contains(':');
+      let main = param.split(':').next().unwrap_or("");
+      let trimmed = main.trim_start_matches('0');
+      if !has_colon && matches!(trimmed, "38" | "48" | "58") {
+        has_style_after_reset = true;
+        match iter.peek().map(|p| p.trim_start_matches('0')) {
+          Some("5") => {
+            let _ = iter.next();
+            let _ = iter.next();
+          }
+          Some("2") => {
+            let _ = iter.next();
+            // ISO-8613-3 allows an optional empty colorspace id (`38;2;;R;G;B`)
+            if iter.peek() == Some(&"") {
+              let _ = iter.next();
+            }
+            let _ = iter.next();
+            let _ = iter.next();
+            let _ = iter.next();
+          }
+          _ => {}
+        }
+      } else if trimmed.is_empty() {
+        has_reset = true;
+        has_style_after_reset = false;
+      } else {
+        has_style_after_reset = true;
+      }
+    }
+    if has_reset {
+      out.clear();
+    }
+    if has_style_after_reset {
+      out.push(esc);
+    }
+  });
+}
+
+fn sgr_params(esc: &str) -> Option<&str> {
+  let bytes = esc.as_bytes();
+  if bytes.len() >= 3
+    && bytes[0] == 0x1b
+    && bytes[1] == b'['
+    && bytes[bytes.len() - 1] == b'm'
+  {
+    let params = &esc[2..bytes.len() - 1];
+    if params
+      .bytes()
+      .all(|b| matches!(b, b'0'..=b'9' | b';' | b':'))
+    {
+      return Some(params);
+    }
+  }
+  None
+}
+
 #[inline]
 fn plain_char_width_at(text: &str, start_col: usize) -> usize {
   let mut col = start_col;
@@ -488,6 +565,41 @@ mod test {
       super::visible_width("\x1b[32ma\x1b[0m\t\x1b[31mb\x1b[0m"),
       9
     );
+  }
+
+  #[test]
+  fn should_collect_active_sgr_since_last_reset() {
+    fn active(s: &str) -> Vec<&str> {
+      let mut out = Vec::new();
+      super::collect_active_sgr(s, &mut out);
+      out
+    }
+
+    assert_eq!(active("plain text"), Vec::<&str>::new());
+    assert_eq!(active("\x1b[31mhello"), vec!["\x1b[31m"]);
+    assert_eq!(active("\x1b[1m\x1b[31mhello"), vec!["\x1b[1m", "\x1b[31m"]);
+    assert_eq!(active("\x1b[31mhello\x1b[0m"), Vec::<&str>::new());
+    assert_eq!(active("\x1b[31mhello\x1b[00m"), Vec::<&str>::new());
+    assert_eq!(active("\x1b[31mhello\x1b[m"), Vec::<&str>::new());
+    assert_eq!(active("\x1b[31m\x1b[0;32mhi"), vec!["\x1b[0;32m"]);
+    assert_eq!(active("\x1b[31m\x1b[;32mhi"), vec!["\x1b[;32m"]);
+    assert_eq!(active("\x1b[31;0;32mhi"), vec!["\x1b[31;0;32m"]);
+    assert_eq!(active("\x1b[31;0mhi"), Vec::<&str>::new());
+    assert_eq!(active("\x1b[31m\x1b[0:0mhi"), Vec::<&str>::new());
+    assert_eq!(active("\x1b[38;0mhi"), Vec::<&str>::new());
+    // RGB black (0;0;0) and 256-color index 0 must not be treated as SGR reset
+    assert_eq!(active("\x1b[38;2;0;0;0mhi"), vec!["\x1b[38;2;0;0;0m"]);
+    assert_eq!(active("\x1b[38;2;;0;0;0mhi"), vec!["\x1b[38;2;;0;0;0m"]);
+    assert_eq!(active("\x1b[38;2;;255;0;0mhi"), vec!["\x1b[38;2;;255;0;0m"]);
+    assert_eq!(active("\x1b[38;02;0;0;0mhi"), vec!["\x1b[38;02;0;0;0m"]);
+    assert_eq!(active("\x1b[48;5;0mhi"), vec!["\x1b[48;5;0m"]);
+    assert_eq!(active("\x1b[1;38;5;0mhi"), vec!["\x1b[1;38;5;0m"]);
+    assert_eq!(active("\x1b[038;05;0mhi"), vec!["\x1b[038;05;0m"]);
+    assert_eq!(active("\x1b[38:2::0:0:0mhi"), vec!["\x1b[38:2::0:0:0m"]);
+    assert_eq!(active("\x1b[38:2::0:0:0;0mhi"), Vec::<&str>::new());
+    assert_eq!(active("\x1b[38;2;0;0;0;0mhi"), Vec::<&str>::new());
+    // private CSI ending in 'm' is not SGR
+    assert_eq!(active("\x1b[>4;2mhi"), Vec::<&str>::new());
   }
 
   #[test]
