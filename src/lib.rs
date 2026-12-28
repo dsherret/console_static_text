@@ -720,7 +720,11 @@ fn render_text_into<'a>(
   rev_lines: &mut Vec<PendingLine<'a>>,
   para_buf: &mut VecDeque<PendingLine<'a>>,
 ) {
-  if text.is_empty() || terminal_height.is_some_and(|h| rev_lines.len() >= h) {
+  if terminal_height.is_some_and(|h| rev_lines.len() >= h) {
+    return;
+  }
+  if text.is_empty() {
+    rev_lines.push(PendingLine::new("", 0));
     return;
   }
 
@@ -1869,5 +1873,66 @@ mod test {
     tester.set_cols(Some(0));
     let clear = tester.render_clear().unwrap();
     assert_eq!(clear, "~MOVE0~~CUP1~~CLEAR_CDOWN~");
+  }
+
+  #[test]
+  fn empty_text_item_occupies_a_blank_line() {
+    let size = ConsoleSize {
+      cols: Some(10),
+      rows: Some(10),
+    };
+    let mut s = ConsoleStaticText::new(move || size);
+    let items = [TextItem::new("a"), TextItem::new(""), TextItem::new("b")];
+    let result = s.render_items_with_size(items.iter(), size).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}a\r\n\r\nb{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // consistent under cols: None and with HangingText
+    let unbounded = ConsoleSize {
+      cols: None,
+      rows: Some(10),
+    };
+    let mut s = ConsoleStaticText::new(move || unbounded);
+    let items = [
+      TextItem::new("a"),
+      TextItem::with_hanging_indent("", 4),
+      TextItem::new("b"),
+    ];
+    let result = s.render_items_with_size(items.iter(), unbounded).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}a\r\n\r\nb{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // respects row truncation (including rows: 0)
+    let short = ConsoleSize {
+      cols: Some(10),
+      rows: Some(2),
+    };
+    let mut s = ConsoleStaticText::new(move || short);
+    let items = [TextItem::new("a"), TextItem::new("b"), TextItem::new("")];
+    let result = s.render_items_with_size(items.iter(), short).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}b\r\n{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    let zero_rows = ConsoleSize {
+      cols: Some(10),
+      rows: Some(0),
+    };
+    let mut s = ConsoleStaticText::new(move || zero_rows);
+    assert_eq!(s.render_items_with_size(items.iter(), zero_rows), None);
   }
 }
