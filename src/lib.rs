@@ -209,13 +209,12 @@ impl ConsoleStaticText {
     text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
     size: ConsoleSize,
   ) -> std::io::Result<()> {
-    let new_lines = render_items(text_items, size);
+    let rendered = render_items(text_items, size);
     self.render_buf.clear();
-    let emitted = self.state.write_render_items(
-      new_lines.as_slice(),
-      size,
-      &mut self.render_buf,
-    );
+    let emitted =
+      self
+        .state
+        .write_render_items(&rendered, size, &mut self.render_buf);
     if emitted {
       let result = std::io::stderr().write_all(self.render_buf.as_bytes());
       self.render_buf.clear();
@@ -223,8 +222,8 @@ impl ConsoleStaticText {
         self.render_buf.shrink_to(MAX_RENDER_BUF_CAP);
       }
       result?;
-      self.state.commit_items(new_lines.as_slice(), size);
-    } else if new_lines.is_empty() {
+      self.state.commit_items(&rendered, size);
+    } else if rendered.lines.is_empty() {
       self.state.last_lines.clear();
       self.state.last_size = Some(size);
     }
@@ -243,22 +242,30 @@ impl ConsoleStaticText {
     text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
     size: ConsoleSize,
   ) -> Option<String> {
-    let new_lines = render_items(text_items, size);
+    let rendered = render_items(text_items, size);
     let mut text = String::new();
-    let emitted =
-      self
-        .state
-        .write_render_items(new_lines.as_slice(), size, &mut text);
+    let emitted = self.state.write_render_items(&rendered, size, &mut text);
     if emitted {
-      self.state.commit_items(new_lines.as_slice(), size);
+      self.state.commit_items(&rendered, size);
       Some(text)
     } else {
-      if new_lines.is_empty() {
+      if rendered.lines.is_empty() {
         self.state.last_lines.clear();
         self.state.last_size = Some(size);
       }
       None
     }
+  }
+}
+
+struct RenderedLines<'a> {
+  leading_sgr: Vec<&'a str>,
+  lines: Vec<PendingLine<'a>>,
+}
+
+impl RenderedLines<'_> {
+  fn leading_sgr_bytes(&self) -> usize {
+    self.leading_sgr.iter().map(|s| s.len()).sum()
   }
 }
 
@@ -291,15 +298,16 @@ impl RenderState {
 
   fn write_render_items(
     &self,
-    new_lines: &[PendingLine<'_>],
+    rendered: &RenderedLines<'_>,
     size: ConsoleSize,
     out: &mut String,
   ) -> bool {
+    let new_lines = &rendered.lines;
     if new_lines.is_empty() {
       return false;
     }
     let is_terminal_different_size = self.last_size != Some(size);
-    if !is_terminal_different_size && self.last_lines.equals_pending(new_lines)
+    if !is_terminal_different_size && self.last_lines.equals_rendered(rendered)
     {
       return false;
     }
@@ -310,7 +318,9 @@ impl RenderState {
       self.last_lines.len()
     };
     let move_up_count = last_line_count.saturating_sub(1);
-    let mut cap = VTS_MOVE_TO_ZERO_COL.len() + vts_move_up_len(move_up_count);
+    let mut cap = VTS_MOVE_TO_ZERO_COL.len()
+      + vts_move_up_len(move_up_count)
+      + rendered.leading_sgr_bytes();
     if is_terminal_different_size {
       cap += VTS_CLEAR_CURSOR_DOWN.len();
     }
@@ -341,6 +351,10 @@ impl RenderState {
     for (i, new_line) in new_lines.iter().enumerate() {
       if i > 0 {
         out.push_str("\r\n");
+      } else {
+        for sgr in &rendered.leading_sgr {
+          out.push_str(sgr);
+        }
       }
       new_line.write_to(out);
       if !is_terminal_different_size
@@ -360,8 +374,8 @@ impl RenderState {
     true
   }
 
-  fn commit_items(&mut self, new_lines: &[PendingLine<'_>], size: ConsoleSize) {
-    self.last_lines.replace_with_pending(new_lines);
+  fn commit_items(&mut self, rendered: &RenderedLines<'_>, size: ConsoleSize) {
+    self.last_lines.replace_with_rendered(rendered);
     self.last_size = Some(size);
   }
 }
@@ -429,31 +443,46 @@ impl LastLines {
     self.lines.clear();
   }
 
-  fn equals_pending(&self, new_lines: &[PendingLine<'_>]) -> bool {
+  fn equals_rendered(&self, rendered: &RenderedLines<'_>) -> bool {
+    let new_lines = &rendered.lines;
     if self.lines.len() != new_lines.len() {
       return false;
     }
-    for (meta, pl) in self.lines.iter().zip(new_lines.iter()) {
-      if meta.char_width != pl.char_width
-        || (meta.end - meta.start) != pl.byte_len()
-      {
+    for (i, (meta, pl)) in self.lines.iter().zip(new_lines.iter()).enumerate() {
+      let mut expected = &self.buf[meta.start..meta.end];
+      if i == 0 && !rendered.leading_sgr.is_empty() {
+        for sgr in &rendered.leading_sgr {
+          let Some(rest) = expected.strip_prefix(sgr) else {
+            return false;
+          };
+          expected = rest;
+        }
+      }
+      if meta.char_width != pl.char_width || expected.len() != pl.byte_len() {
         return false;
       }
-      if !pl.eq_str(&self.buf[meta.start..meta.end]) {
+      if !pl.eq_str(expected) {
         return false;
       }
     }
     true
   }
 
-  fn replace_with_pending(&mut self, new_lines: &[PendingLine<'_>]) {
+  fn replace_with_rendered(&mut self, rendered: &RenderedLines<'_>) {
+    let new_lines = &rendered.lines;
     self.buf.clear();
     self.lines.clear();
-    let total_bytes: usize = new_lines.iter().map(PendingLine::byte_len).sum();
+    let total_bytes = rendered.leading_sgr_bytes()
+      + new_lines.iter().map(PendingLine::byte_len).sum::<usize>();
     self.buf.reserve(total_bytes);
     self.lines.reserve(new_lines.len());
-    for pl in new_lines {
+    for (i, pl) in new_lines.iter().enumerate() {
       let start = self.buf.len();
+      if i == 0 {
+        for sgr in &rendered.leading_sgr {
+          self.buf.push_str(sgr);
+        }
+      }
       pl.write_to(&mut self.buf);
       let end = self.buf.len();
       self.lines.push(LineMeta {
@@ -579,6 +608,14 @@ impl<'a> PendingLine<'a> {
   fn has_visible_content(&self) -> bool {
     self.char_width > self.indent
   }
+
+  fn first_segment_start(&self) -> Option<usize> {
+    match &self.segments {
+      LineSegments::Empty => None,
+      LineSegments::Single(range) => Some(range.start),
+      LineSegments::Multiple(ranges) => ranges.first().map(|r| r.start),
+    }
+  }
 }
 
 fn resized_line_count(last_lines: &LastLines, size: ConsoleSize) -> usize {
@@ -666,7 +703,7 @@ fn advance_wrapped_plain_chunk(
 fn render_items<'a>(
   text_items: impl DoubleEndedIterator<Item = &'a TextItem<'a>>,
   size: ConsoleSize,
-) -> Vec<PendingLine<'a>> {
+) -> RenderedLines<'a> {
   let terminal_width = size.cols.map(|c| c as usize);
   let terminal_height = size.rows.map(|c| c as usize);
 
@@ -679,6 +716,7 @@ fn render_items<'a>(
     _ => Vec::new(),
   };
   let mut para_buf: VecDeque<PendingLine<'a>> = VecDeque::new();
+  let mut leading_sgr: Vec<&'a str> = Vec::new();
   for item in iter {
     if let Some(h) = terminal_height
       && rev_lines.len() >= h
@@ -691,14 +729,17 @@ fn render_items<'a>(
         (text.as_ref(), *indent as usize)
       }
     };
-    render_text_into(
+    if let Some(skipped_prefix) = render_text_into(
       text,
       indent,
       terminal_width,
       terminal_height,
       &mut rev_lines,
       &mut para_buf,
-    );
+    ) {
+      ansi::collect_active_sgr(skipped_prefix, &mut leading_sgr);
+      break;
+    }
   }
   rev_lines.reverse();
 
@@ -706,12 +747,16 @@ fn render_items<'a>(
   if rev_lines.is_empty() && terminal_height != Some(0) {
     rev_lines.push(PendingLine::new("", 0));
   }
-  rev_lines
+  RenderedLines {
+    leading_sgr,
+    lines: rev_lines,
+  }
 }
 
-// appends pending lines for a single text item directly into `rev_lines` in
+// Appends pending lines for a single text item directly into `rev_lines` in
 // bottom-up order, iterating paragraphs lazily from the end so skipped
-// paragraphs above the visible window are never scanned or wrapped
+// paragraphs above the visible window are never scanned or wrapped. Returns
+// the skipped prefix slice of `text` when lines were truncated off the top.
 fn render_text_into<'a>(
   text: &'a str,
   hanging_indent: usize,
@@ -719,17 +764,24 @@ fn render_text_into<'a>(
   terminal_height: Option<usize>,
   rev_lines: &mut Vec<PendingLine<'a>>,
   para_buf: &mut VecDeque<PendingLine<'a>>,
-) {
+) -> Option<&'a str> {
   if terminal_height.is_some_and(|h| rev_lines.len() >= h) {
-    return;
+    return None;
   }
   if text.is_empty() {
     rev_lines.push(PendingLine::new("", 0));
-    return;
+    return None;
   }
 
   let had_trailing_lf = text.ends_with('\n');
+  let mut para_end = if had_trailing_lf {
+    text.len() - 1
+  } else {
+    text.len()
+  };
+
   for (rev_idx, raw_p) in text.rsplit_terminator('\n').enumerate() {
+    let para_start = para_end - raw_p.len();
     // strip the '\r' of any CRLF pair while keeping a lone trailing '\r'
     let p = if rev_idx > 0 || had_trailing_lf {
       raw_p.strip_suffix('\r').unwrap_or(raw_p)
@@ -764,21 +816,9 @@ fn render_text_into<'a>(
           last_line => {
             if let Some(pl) = last_line {
               rev_lines.push(pl);
-              if let Some(h) = terminal_height
-                && rev_lines.len() >= h
-              {
-                para_buf.clear();
-                return;
-              }
             }
             while let Some(pl) = para_buf.pop_back() {
               rev_lines.push(pl);
-              if let Some(h) = terminal_height
-                && rev_lines.len() >= h
-              {
-                para_buf.clear();
-                return;
-              }
             }
           }
         }
@@ -788,9 +828,13 @@ fn render_text_into<'a>(
     if let Some(h) = terminal_height
       && rev_lines.len() >= h
     {
-      break;
+      let seg_start = rev_lines.last().and_then(|l| l.first_segment_start());
+      let skipped_end = para_start + seg_start.unwrap_or(0);
+      return (skipped_end > 0).then(|| &text[..skipped_end]);
     }
+    para_end = para_start.saturating_sub(1);
   }
+  None
 }
 
 // wraps a single paragraph, placing any completed wrapped lines in `lines`
@@ -1934,5 +1978,160 @@ mod test {
     };
     let mut s = ConsoleStaticText::new(move || zero_rows);
     assert_eq!(s.render_items_with_size(items.iter(), zero_rows), None);
+  }
+
+  #[test]
+  fn carries_active_sgr_across_height_truncated_lines() {
+    // multi-paragraph truncation carries active SGR to first visible line
+    let size = ConsoleSize {
+      cols: Some(20),
+      rows: Some(2),
+    };
+    let mut s = ConsoleStaticText::new(move || size);
+    let result = s
+      .render_with_size(
+        "\x1b[1m\x1b[31mline 1\nline 2\nline 3\nline 4\x1b[0m",
+        size,
+      )
+      .unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}\x1b[1m\x1b[31mline 3\r\nline 4\x1b[0m{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+    // identical re-render still returns None
+    assert_eq!(
+      s.render_with_size(
+        "\x1b[1m\x1b[31mline 1\nline 2\nline 3\nline 4\x1b[0m",
+        size
+      ),
+      None
+    );
+
+    // changing carried-over SGR on truncated prefix triggers redraw
+    let result = s
+      .render_with_size(
+        "\x1b[1m\x1b[32mline 1\nline 2\nline 3\nline 4\x1b[0m",
+        size,
+      )
+      .unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}\x1b[1m\x1b[32mline 3\r\nline 4\x1b[0m{}",
+        VTS_MOVE_TO_ZERO_COL,
+        vts_move_up(1),
+        VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // reset before visible window leaves no carried-over SGR
+    let mut s = ConsoleStaticText::new(move || size);
+    let result = s
+      .render_with_size("\x1b[31mline 1\x1b[0m\nline 2\nline 3\nline 4", size)
+      .unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}line 3\r\nline 4{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // wrapped single-paragraph truncation carries SGR onto the surviving line
+    let one_row = ConsoleSize {
+      cols: Some(10),
+      rows: Some(1),
+    };
+    let mut s = ConsoleStaticText::new(move || one_row);
+    let result = s
+      .render_with_size("\x1b[31m0123456789abcdef\x1b[0m", one_row)
+      .unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}\x1b[31mabcdef\x1b[0m{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // cols: None truncation carries active SGR too
+    let unbounded = ConsoleSize {
+      cols: None,
+      rows: Some(1),
+    };
+    let mut s = ConsoleStaticText::new(move || unbounded);
+    let result = s
+      .render_with_size("\x1b[32mline 1\nline 2\x1b[0m", unbounded)
+      .unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}\x1b[32mline 2\x1b[0m{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // hanging indent preserves carried-over SGR before the indent
+    let mut s = ConsoleStaticText::new(move || one_row);
+    let items = [TextItem::with_hanging_indent(
+      "\x1b[41m0123456789abcdef\x1b[0m",
+      2,
+    )];
+    let result = s.render_items_with_size(items.iter(), one_row).unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}\x1b[41m  abcdef\x1b[0m{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    // CRLF, empty paragraph boundary, multi-byte UTF-8 wrap, and resize/clear
+    let mut s = ConsoleStaticText::new(move || size);
+    let result = s
+      .render_with_size("\x1b[31ml1\r\n\r\nl3\x1b[0m", size)
+      .unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}\x1b[31m\r\nl3\x1b[0m{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+
+    let narrow = ConsoleSize {
+      cols: Some(4),
+      rows: Some(1),
+    };
+    let mut s = ConsoleStaticText::new(move || narrow);
+    let result = s
+      .render_with_size("\x1b[33mあいうえ\x1b[0m", narrow)
+      .unwrap();
+    assert_eq!(
+      result,
+      format!(
+        "{}{}\x1b[33mうえ\x1b[0m{}",
+        VTS_MOVE_TO_ZERO_COL, VTS_CLEAR_CURSOR_DOWN, VTS_MOVE_TO_ZERO_COL,
+      )
+    );
+    // resize to cols: 2 wraps "うえ" (4 cols) into 2 rows -> CUP1
+    let clear = s
+      .render_clear_with_size(ConsoleSize {
+        cols: Some(2),
+        rows: Some(5),
+      })
+      .unwrap();
+    assert_eq!(
+      clear,
+      format!(
+        "{}{}{}",
+        VTS_MOVE_TO_ZERO_COL,
+        vts_move_up(1),
+        VTS_CLEAR_CURSOR_DOWN,
+      )
+    );
   }
 }
